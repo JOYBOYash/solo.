@@ -132,6 +132,25 @@ every singing account to User Management while the app is in Development Mode.
 `VITE_ALLOW_PERSONAL_KEYS=1` restores visitor-supplied keys for a self-hosted
 build, but should stay unset on a public deployment.
 
+## Security
+
+Solo is a static app with no backend. The threat model, implemented controls,
+owner checklist, and accepted residual risks live in [SECURITY.md](SECURITY.md).
+Before a public launch, at minimum:
+
+- Restrict the shared YouTube key to your production website and YouTube Data
+  API v3, and set budget alerts. The key is public in the bundle; its quota is
+  the real limit.
+- Register the exact `https://your-domain/callback` redirect URI in Spotify and
+  never add a Client Secret. Apply for extended Spotify quota before opening the
+  app beyond Development Mode.
+- Deploy the supplied `vercel.json`, `netlify.toml`, or `firebase.json` so the
+  CSP and security headers are served, and verify them on the live domain.
+
+Spotify tokens live in `localStorage` because there is no backend. The app
+mitigates that with a strict CSP, no HTML injection sinks, and runtime
+validation, but a backend with `HttpOnly` cookies would be the stronger design.
+
 ## Keys and setup
 
 ### YouTube
@@ -268,9 +287,13 @@ Solo ships a manifest, 192/512/maskable icons, an Apple touch icon and a small
 hand-written service worker. Installation is optional.
 
 - **Chrome or Edge desktop:** **Install app** on the home page or the address-bar
-  install icon.
+  install icon, when the browser offers installation.
 - **Android:** browser menu → **Install app**.
 - **iPhone/iPad:** Share → **Add to Home Screen**.
+
+Solo hides its Install controls once the app is running installed (standalone
+window, iOS home-screen mode, or the persisted install marker), and shows them
+only while the browser reports an install route.
 
 The service worker caches the app shell and hashed Vite assets, so an installed
 Solo opens offline. YouTube search, Spotify playback and lyrics still need the
@@ -310,6 +333,7 @@ src/
     lrclib.ts           LRCLIB + lyrics.ovh lookup, scoring, LRC parser
     clean.ts            version-aware title/artist cleanup
     config.ts           Client ID storage, env defaults, redirect URI
+    security.ts         runtime validation for untrusted external data
 ```
 
 ## Notes on the APIs

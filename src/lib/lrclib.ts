@@ -19,6 +19,7 @@ import {
   versionTags,
   type VersionTag,
 } from './clean';
+import { isRecord, multilineText, number, text } from './security';
 
 const BASE = 'https://lrclib.net';
 const OVH_BASE = 'https://api.lyrics.ovh/v1';
@@ -27,6 +28,9 @@ const CLIENT_IDENTITY = 'Solo 1.0.0 (public duet player)';
 const MATCH_THRESHOLD = 48;
 const MIN_ARTIST_SCORE = 12;
 const REQUEST_TIMEOUT_MS = 8000;
+const MAX_CACHE_ENTRIES = 100;
+const MAX_LYRICS_LENGTH = 60_000;
+const MAX_SYNCED_LENGTH = 120_000;
 
 /** Abort a stalled third-party request; undefined if the browser lacks it. */
 function requestSignal(): AbortSignal | undefined {
@@ -62,12 +66,6 @@ interface LrcRecord {
   syncedLyrics: string | null;
 }
 
-interface ItunesTrack {
-  trackName?: string;
-  artistName?: string;
-  trackTimeMillis?: number;
-}
-
 interface MatchTarget {
   rawTitle: string;
   queryTitle: string;
@@ -87,6 +85,35 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Rebuild an LRCLIB record with bounded, typed fields. */
+function normalizeLrcRecord(value: unknown): LrcRecord | null {
+  if (!isRecord(value)) return null;
+  const trackName = text(value.trackName, 300);
+  if (!trackName) return null;
+  const id = Math.round(number(value.id, 0, 0, 1_000_000_000_000));
+
+  return {
+    id: id || undefined,
+    trackName,
+    artistName: text(value.artistName, 300),
+    albumName: text(value.albumName, 300),
+    duration: Math.round(number(value.duration, 0, 0, 86_400)),
+    instrumental: value.instrumental === true,
+    plainLyrics: multilineText(value.plainLyrics, MAX_LYRICS_LENGTH),
+    syncedLyrics: multilineText(value.syncedLyrics, MAX_SYNCED_LENGTH),
+  };
+}
+
+function normalizeRecords(value: unknown): LrcRecord[] {
+  if (!Array.isArray(value)) return [];
+  const out: LrcRecord[] = [];
+  for (const entry of value.slice(0, 60)) {
+    const record = normalizeLrcRecord(entry);
+    if (record) out.push(record);
+  }
+  return out;
+}
+
 async function lrcFetch(path: string): Promise<Response | null> {
   try {
     const res = await fetch(`${BASE}${path}`, {
@@ -94,6 +121,9 @@ async function lrcFetch(path: string): Promise<Response | null> {
         'Lrclib-Client': CLIENT_IDENTITY,
         'X-User-Agent': CLIENT_IDENTITY,
       },
+      cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
       signal: requestSignal(),
     });
     if (res.ok) return res;
@@ -105,6 +135,9 @@ async function lrcFetch(path: string): Promise<Response | null> {
           'Lrclib-Client': CLIENT_IDENTITY,
           'X-User-Agent': CLIENT_IDENTITY,
         },
+        cache: 'no-store',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
         signal: requestSignal(),
       });
       if (second.ok) return second;
@@ -122,8 +155,7 @@ async function searchLrc(trackName: string, artistName: string): Promise<LrcReco
   const res = await lrcFetch(`/api/search?${params.toString()}`);
   if (!res) return [];
   try {
-    const data = (await res.json()) as unknown;
-    return Array.isArray(data) ? (data as LrcRecord[]) : [];
+    return normalizeRecords(await res.json());
   } catch {
     return [];
   }
@@ -133,8 +165,7 @@ async function searchLrcQuery(query: string): Promise<LrcRecord[]> {
   const res = await lrcFetch(`/api/search?q=${encodeURIComponent(query)}`);
   if (!res) return [];
   try {
-    const data = (await res.json()) as unknown;
-    return Array.isArray(data) ? (data as LrcRecord[]) : [];
+    return normalizeRecords(await res.json());
   } catch {
     return [];
   }
@@ -144,7 +175,7 @@ async function searchLrcQuery(query: string): Promise<LrcRecord[]> {
 export function parseLrc(text: string): LyricLine[] {
   const out: LyricLine[] = [];
   const stamp = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
-  for (const raw of text.split(/\r?\n/)) {
+  for (const raw of text.slice(0, MAX_SYNCED_LENGTH).split(/\r?\n/).slice(0, 5000)) {
     stamp.lastIndex = 0;
     const times: number[] = [];
     let match: RegExpExecArray | null;
@@ -158,8 +189,11 @@ export function parseLrc(text: string): LyricLine[] {
       end = stamp.lastIndex;
     }
     if (!times.length) continue;
-    const line = raw.slice(end).trim();
-    for (const time of times) out.push({ time, text: line });
+    const line = raw.slice(end).trim().slice(0, 1000);
+    for (const time of times) {
+      if (out.length >= 8000) return out.sort((a, b) => a.time - b.time);
+      out.push({ time, text: line });
+    }
   }
   out.sort((a, b) => a.time - b.time);
   return out;
@@ -176,10 +210,10 @@ function recordToLyrics(record: LrcRecord): Lyrics {
 }
 
 function sanitizePlain(raw: string): string {
-  const text = raw.replace(/\r\n?/g, '\n').trim();
-  if (!text) return '';
-  if (/^(?:instrumental|no lyrics|sorry,? no lyrics)/i.test(text)) return '';
-  return text.replace(/\n{3,}/g, '\n\n');
+  const textValue = raw.replace(/\r\n?/g, '\n').slice(0, MAX_LYRICS_LENGTH).trim();
+  if (!textValue) return '';
+  if (/^(?:instrumental|no lyrics|sorry,? no lyrics)/i.test(textValue)) return '';
+  return textValue.replace(/\n{3,}/g, '\n\n');
 }
 
 interface ScoredRecord {
@@ -396,22 +430,32 @@ async function verifySongForOvh(target: MatchTarget): Promise<string | null> {
   try {
     const res = await fetch(
       `${ITUNES_BASE}?term=${encodeURIComponent(term)}&entity=song&limit=12`,
-      { headers: { Accept: 'application/json' }, signal: requestSignal() },
+      {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+        credentials: 'omit',
+        referrerPolicy: 'no-referrer',
+        signal: requestSignal(),
+      },
     );
     if (!res.ok) return null;
-    const data = (await res.json()) as { results?: ItunesTrack[] };
+    const data: unknown = await res.json();
+    const results =
+      isRecord(data) && Array.isArray(data.results) ? data.results.slice(0, 24) : [];
     const primaryKey = normalizeName(target.primary);
-    for (const item of data.results ?? []) {
-      const title = item.trackName?.trim();
-      const artist = item.artistName?.trim();
+    for (const rawItem of results) {
+      if (!isRecord(rawItem)) continue;
+      const title = text(rawItem.trackName, 300);
+      const artist = text(rawItem.artistName, 300);
       if (!title || !artist) continue;
       // The target has no version tag here, so a version-tagged catalog hit is
       // a different recording and must not validate the fallback.
       if (versionTags(title).length) continue;
       if (!itunesTitleMatches(title, target)) continue;
       if (!itunesArtistMatches(normalizeName(artist), primaryKey)) continue;
-      if (target.durationSec > 0 && item.trackTimeMillis) {
-        const diff = Math.abs(item.trackTimeMillis / 1000 - target.durationSec);
+      const trackMs = number(rawItem.trackTimeMillis, 0, 0, 86_400_000);
+      if (target.durationSec > 0 && trackMs) {
+        const diff = Math.abs(trackMs / 1000 - target.durationSec);
         if (diff > 10) continue;
       }
       return title;
@@ -444,11 +488,19 @@ async function fetchOvh(target: MatchTarget): Promise<Lyrics | null> {
     try {
       const res = await fetch(
         `${OVH_BASE}/${encodeURIComponent(target.primary)}/${encodeURIComponent(title)}`,
-        { headers: { Accept: 'application/json' }, signal: requestSignal() },
+        {
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+          credentials: 'omit',
+          referrerPolicy: 'no-referrer',
+          signal: requestSignal(),
+        },
       );
       if (!res.ok) continue;
-      const data = (await res.json()) as { lyrics?: string };
-      const plain = sanitizePlain(data.lyrics ?? '');
+      const data: unknown = await res.json();
+      const lyrics =
+        isRecord(data) && typeof data.lyrics === 'string' ? data.lyrics : '';
+      const plain = sanitizePlain(lyrics);
       if (plain) return { synced: null, plain, source: 'lyrics.ovh' };
     } catch {
       /* try the next spelling, or give up quietly */
@@ -548,13 +600,20 @@ export async function fetchLyrics(
   albumName: string,
   durationMs: number,
 ): Promise<Lyrics> {
-  const rawTitle = trackName.trim();
-  const primary = cleanArtist(artists);
-  const durationSec = Math.max(0, Math.round((durationMs || 0) / 1000));
+  const rawTitle = text(trackName, 300);
+  if (!rawTitle) return { synced: null, plain: null };
+
+  const artistList = Array.isArray(artists) ? artists : [];
+  const safeArtists = Array.from(
+    new Set(artistList.slice(0, 20).map((artist) => text(artist, 200)).filter(Boolean)),
+  );
+  const safeAlbum = text(albumName, 300);
+  const primary = cleanArtist(safeArtists);
+  const durationSec = Math.round(number(durationMs, 0, 0, 86_400_000) / 1000);
   const key = [
     normalizeName(rawTitle),
-    normalizeName(artists.join(' ')),
-    normalizeName(albumName),
+    normalizeName(safeArtists.join(' ')),
+    normalizeName(safeAlbum),
     Math.round(durationSec / 5),
   ].join('::');
 
@@ -568,10 +627,10 @@ export async function fetchLyrics(
     rawTitle,
     queryTitle: lyricsTitle(rawTitle),
     coreTitle: cleanTitle(rawTitle),
-    artists,
+    artists: safeArtists,
     primary,
-    artistKeys: artists.map((artist) => normalizeName(artist)).filter(Boolean),
-    albumName,
+    artistKeys: safeArtists.map((artist) => normalizeName(artist)).filter(Boolean),
+    albumName: safeAlbum,
     durationSec,
     expectedTags: versionTags(rawTitle),
   };
@@ -581,6 +640,10 @@ export async function fetchLyrics(
       // Cache real answers and confirmed instrumentals, not transient misses.
       if (lyrics.synced?.length || lyrics.plain || lyrics.instrumental) {
         cache.set(key, lyrics);
+        if (cache.size > MAX_CACHE_ENTRIES) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
+        }
       }
       return lyrics;
     })

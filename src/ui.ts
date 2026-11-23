@@ -41,7 +41,7 @@ import {
   trendingYouTube,
 } from './lib/youtube';
 import type { YouTubeTrack } from './lib/playback';
-import { installApp, isStandalone } from './lib/pwa';
+import { canOfferInstall, installApp, onInstallStateChange } from './lib/pwa';
 import { allowPersonalSources } from './lib/deployment';
 import { icon, type IconName } from './icons';
 
@@ -102,16 +102,49 @@ function navLink(
   ) as HTMLButtonElement;
 }
 
+/** An empty slot that is filled only while an install route is available. */
+function installSlot(where: 'nav' | 'home'): HTMLElement {
+  return el('span', {
+    class: 'install-slot',
+    'data-install-slot': where,
+    hidden: true,
+  });
+}
+
+/** Keep every install entry in sync with the real PWA state. */
+function syncInstallSlots(): void {
+  const available = canOfferInstall();
+  for (const slot of document.querySelectorAll<HTMLElement>('[data-install-slot]')) {
+    if (!available) {
+      slot.replaceChildren();
+      slot.hidden = true;
+      continue;
+    }
+    slot.hidden = false;
+    if (slot.childElementCount) continue;
+    if (slot.dataset.installSlot === 'nav') {
+      slot.append(navLink('Install', 'download', false, () => void installApp()));
+    } else {
+      slot.append(
+        el(
+          'button',
+          { class: 'm-text-link', onclick: () => void installApp() },
+          icon('download', 15),
+          el('span', {}, 'Install app'),
+        ),
+      );
+    }
+  }
+}
+
+onInstallStateChange(syncInstallSlots);
+
 function shell(content: HTMLElement, opts?: { active?: NavSection }): void {
   const me = store.me;
   const loggedIn = isLoggedIn();
   const spotifyReady = loggedIn && Boolean(getClientId());
   const active = opts?.active;
   document.body.style.background = '';
-
-  const installBtn = isStandalone()
-    ? null
-    : navLink('Install', 'download', false, () => void installApp());
 
   app.replaceChildren(
     el(
@@ -136,7 +169,7 @@ function shell(content: HTMLElement, opts?: { active?: NavSection }): void {
         el(
           'div',
           { class: 'nav-user' },
-          installBtn,
+          installSlot('nav'),
           me
             ? el(
                 'div',
@@ -183,13 +216,13 @@ function shell(content: HTMLElement, opts?: { active?: NavSection }): void {
           el('a', { href: '#/guides', onclick: (e) => { e.preventDefault(); goGuides(); } }, 'Setup guides'),
           el(
             'a',
-            { href: 'https://lrclib.net', target: '_blank', rel: 'noopener' },
+            { href: 'https://lrclib.net', target: '_blank', rel: 'noopener noreferrer' },
             'LRCLIB',
           ),
           allowsPersonalSpotify()
             ? el(
                 'a',
-                { href: 'https://developer.spotify.com/dashboard', target: '_blank', rel: 'noopener' },
+                { href: 'https://developer.spotify.com/dashboard', target: '_blank', rel: 'noopener noreferrer' },
                 'Spotify Developers',
               )
             : null,
@@ -197,6 +230,7 @@ function shell(content: HTMLElement, opts?: { active?: NavSection }): void {
       ),
     ),
   );
+  syncInstallSlots();
 }
 
 /* ------------------------------------------------------------
@@ -326,14 +360,7 @@ export function renderHome(): void {
           icon('book', 15),
           el('span', {}, 'Setup guides'),
         ),
-        isStandalone()
-          ? null
-          : el(
-              'button',
-              { class: 'm-text-link', onclick: () => void installApp() },
-              icon('download', 15),
-              el('span', {}, 'Install app'),
-            ),
+        installSlot('home'),
       ),
     ),
   );
@@ -607,7 +634,11 @@ function youtubeSetupCard(): HTMLElement {
             return;
           }
           error.hidden = true;
-          setYouTubeKey(value);
+          if (!setYouTubeKey(value)) {
+            error.hidden = false;
+            error.textContent = 'Solo could not save the key in this browser. Check site storage permissions.';
+            return;
+          }
           ytEditingKey = false;
           toast('YouTube key saved.');
           goYouTube();
@@ -1080,7 +1111,11 @@ function spotifySetupCard(deploymentId: boolean): HTMLElement {
             return;
           }
           error.hidden = true;
-          setClientId(value);
+          if (!setClientId(value)) {
+            error.hidden = false;
+            error.textContent = 'Solo could not save the Client ID in this browser. Check site storage permissions.';
+            return;
+          }
           renderConnectScreen();
         },
       },
@@ -2137,7 +2172,7 @@ function renderGuidePage(slug: GuideSlug): void {
                       class: 'm-guide-step-link',
                       href: step.link.href,
                       target: '_blank',
-                      rel: 'noopener',
+                      rel: 'noopener noreferrer',
                     },
                     el('span', {}, step.link.label),
                     icon('externalLink', 14),

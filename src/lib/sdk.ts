@@ -6,6 +6,7 @@
 
 import { ensureToken } from './auth';
 import type { PlaybackState, PlaybackTrack, PlayerError, SoloPlayer } from './playback';
+import { text } from './security';
 
 const SDK_URL = 'https://sdk.scdn.co/spotify-player.js';
 
@@ -135,7 +136,8 @@ export class PlayerBridge implements SoloPlayer {
     this.player = player;
     this.deviceId = null;
 
-    player.addListener('ready', ((payload: { device_id: string }) => {
+    player.addListener('ready', ((payload: { device_id?: unknown }) => {
+      if (typeof payload?.device_id !== 'string') return;
       this.deviceId = payload.device_id;
       this.onDeviceReady?.();
     }) as never);
@@ -180,7 +182,7 @@ export class PlayerBridge implements SoloPlayer {
         const message =
           kind === 'account'
             ? 'Spotify Premium is required for in-browser playback.'
-            : e.message || 'Spotify playback reported an error.';
+            : text(e?.message, 200) || 'Spotify playback reported an error.';
         this.onError?.(new SdkError(kind, message));
       }) as never);
     }

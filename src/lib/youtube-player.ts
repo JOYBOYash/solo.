@@ -13,6 +13,7 @@ import type {
   SoloPlayer,
   YouTubeTrack,
 } from './playback';
+import { youtubeVideoId } from './security';
 
 interface YTPlayer {
   playVideo(): void;
@@ -168,7 +169,8 @@ export class YouTubePlayer implements SoloPlayer {
   private async connectInternal(): Promise<void> {
     if (this.disposed) throw new Error('This room is closed.');
     const current = this.queue[this.index];
-    if (!current) throw new Error('Nothing is queued to play.');
+    const currentId = youtubeVideoId(current?.id);
+    if (!current || !currentId) throw new Error('Nothing is queued to play.');
 
     const YT = await loadIframeApi();
     if (this.disposed) return;
@@ -189,7 +191,7 @@ export class YouTubePlayer implements SoloPlayer {
 
       try {
         this.player = new YT.Player(this.host, {
-          videoId: current.id,
+          videoId: currentId,
           width: '100%',
           height: '100%',
           playerVars: {
@@ -307,8 +309,9 @@ export class YouTubePlayer implements SoloPlayer {
 
   private loadCurrent(): void {
     const track = this.queue[this.index];
-    if (!track || !this.player) return;
-    this.player.loadVideoById(track.id);
+    const id = youtubeVideoId(track?.id);
+    if (!track || !id || !this.player) return;
+    this.player.loadVideoById(id);
     this.emit();
   }
 

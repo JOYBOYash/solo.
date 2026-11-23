@@ -1,5 +1,7 @@
 // Small DOM helpers shared by every screen.
 
+import { httpsUrl } from './lib/security';
+
 export type Attrs = Record<string, string | number | boolean | ((e: Event) => void)>;
 
 export function el<K extends keyof HTMLElementTagNameMap>(
@@ -34,7 +36,7 @@ export function artwork(
   alt: string,
   label = 'No artwork',
 ): HTMLElement {
-  const url = images?.[0]?.url;
+  const url = httpsUrl(images?.[0]?.url);
   if (url) {
     const img = el('img', { class: cls, src: url, alt, loading: 'lazy' });
     img.addEventListener('error', () => {
@@ -48,7 +50,7 @@ export function artwork(
 
 /** Real avatar image, or a placeholder circle with the user's initial. */
 export function avatar(images: { url: string }[] | undefined, name: string): HTMLElement {
-  const url = images?.[0]?.url;
+  const url = httpsUrl(images?.[0]?.url);
   if (url) return el('img', { class: 'avatar', src: url, alt: '' });
   const initial = (name || 'S').trim().charAt(0).toUpperCase() || 'S';
   return el('span', { class: 'avatar-fallback', 'aria-hidden': 'true' }, initial);
@@ -66,7 +68,8 @@ interface Rgb {
  * refuses cross-origin pixel access (the UI then keeps its neutral fallback).
  */
 export function dominantTint(url: string | undefined): Promise<Rgb | null> {
-  if (!url) return Promise.resolve(null);
+  const safeUrl = httpsUrl(url);
+  if (!safeUrl) return Promise.resolve(null);
   return new Promise((resolve) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -100,7 +103,7 @@ export function dominantTint(url: string | undefined): Promise<Rgb | null> {
       }
     };
     img.onerror = () => resolve(null);
-    img.src = url;
+    img.src = safeUrl;
   });
 }
 

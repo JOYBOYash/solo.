@@ -5,3 +5,11 @@ dist
 .env.*
 !.env.example
 .DS_Store
+.vercel
+.netlify
+.firebase
+*.tsbuildinfo
+*.log
+*.pem
+*.p12
+*.pfx

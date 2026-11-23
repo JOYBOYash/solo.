@@ -51,6 +51,10 @@ export function loadPrefs(): Prefs {
     if (raw) {
       const p = JSON.parse(raw) as Partial<Prefs>;
       const storedBacking = typeof p.backingFactor === 'number' ? p.backingFactor : null;
+      const storedSensitivity =
+        typeof p.sensitivity === 'number' && Number.isFinite(p.sensitivity)
+          ? p.sensitivity
+          : 1;
       return {
         baseVolume: clamp01(p.baseVolume ?? 1),
         // Migrate only the old default; a level the singer chose is kept.
@@ -58,7 +62,7 @@ export function loadPrefs(): Prefs {
           storedBacking === LEGACY_BACKING_FACTOR
             ? DEFAULT_BACKING_FACTOR
             : clamp01(storedBacking ?? DEFAULT_BACKING_FACTOR),
-        sensitivity: Math.min(2, Math.max(0.5, p.sensitivity ?? 1)),
+        sensitivity: Math.min(2, Math.max(0.5, storedSensitivity)),
         mode: p.mode === 'manual' ? 'manual' : 'auto',
         view: readView(p.view),
         theatreStyle: readTheatreStyle(p.theatreStyle),

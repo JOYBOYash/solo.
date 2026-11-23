@@ -134,6 +134,16 @@ export function icon(name: IconName, size = 20, className = ''): SVGSVGElement {
       if (part) svg.classList.add(part);
     }
   }
-  svg.innerHTML = PATHS[name];
+  // The markup is a static, typed icon table. Parse it as SVG and import the
+  // nodes instead of assigning innerHTML, so no HTML parser is involved.
+  const doc = new DOMParser().parseFromString(
+    `<svg xmlns="http://www.w3.org/2000/svg">${PATHS[name]}</svg>`,
+    'image/svg+xml',
+  );
+  if (doc.documentElement.nodeName !== 'parsererror') {
+    for (const child of Array.from(doc.documentElement.childNodes)) {
+      svg.append(document.importNode(child, true));
+    }
+  }
   return svg;
 }

@@ -2,7 +2,7 @@
 // is needed — no secret. A public deployment supplies one shared Client ID so
 // visitors just connect their own Spotify account. Development builds and
 // self-hosted copies can fall back to a Client ID pasted into this browser.
-// A ?client_id= URL parameter still works for one-off shares.
+// A ?client_id= URL parameter still works for one-off shares on those builds.
 
 import { allowPersonalSources } from './deployment';
 
@@ -15,6 +15,15 @@ const ENV_CLIENT_ID = (
   ''
 ).trim();
 const ENV_REDIRECT_URI = (import.meta.env.VITE_SPOTIFY_REDIRECT_URI ?? '').trim();
+
+function readStoredClientId(): string | null {
+  try {
+    const id = localStorage.getItem(CLIENT_ID_KEY)?.trim() ?? '';
+    return CLIENT_ID_PATTERN.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
 
 /** True when a valid Client ID is compiled into this deployment. */
 export function hasDeploymentClientId(): boolean {
@@ -30,28 +39,56 @@ export function deploymentClientId(): string | null {
 export function getClientId(): string | null {
   const deployment = deploymentClientId();
   if (deployment && !allowPersonalSources()) return deployment;
-  const id = localStorage.getItem(CLIENT_ID_KEY)?.trim();
-  if (id && CLIENT_ID_PATTERN.test(id)) return id;
-  return deployment;
+  return readStoredClientId() ?? deployment;
 }
 
-export function setClientId(id: string): void {
-  localStorage.setItem(CLIENT_ID_KEY, id.trim());
+/** Store a browser override. Returns false when the value is not a valid Client ID. */
+export function setClientId(id: string): boolean {
+  const value = id.trim();
+  if (!CLIENT_ID_PATTERN.test(value)) return false;
+  try {
+    localStorage.setItem(CLIENT_ID_KEY, value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function clearClientId(): void {
-  localStorage.removeItem(CLIENT_ID_KEY);
+  try {
+    localStorage.removeItem(CLIENT_ID_KEY);
+  } catch {
+    /* storage disabled */
+  }
 }
 
 /** True when the browser is overriding a deployment-provided Client ID. */
 export function hasLocalClientIdOverride(): boolean {
   if (hasDeploymentClientId() && !allowPersonalSources()) return false;
-  return Boolean(localStorage.getItem(CLIENT_ID_KEY)?.trim());
+  return readStoredClientId() !== null;
 }
 
 /** True when this build can ask for a personal Spotify app Client ID. */
 export function allowsPersonalSpotify(): boolean {
   return allowPersonalSources();
+}
+
+/** Accept only HTTPS redirects, or HTTP on a loopback address for local dev. */
+function safeRedirectUri(value: string): string | null {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return null;
+    const loopback =
+      url.hostname === '127.0.0.1' ||
+      url.hostname === 'localhost' ||
+      url.hostname === '[::1]';
+    if (url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) {
+      return url.href;
+    }
+  } catch {
+    /* invalid URL */
+  }
+  return null;
 }
 
 /**
@@ -61,7 +98,8 @@ export function allowsPersonalSpotify(): boolean {
  * hosts (https://domain/callback) and sub-path deployments.
  */
 export function redirectUri(): string {
-  if (ENV_REDIRECT_URI) return ENV_REDIRECT_URI;
+  const configured = ENV_REDIRECT_URI ? safeRedirectUri(ENV_REDIRECT_URI) : null;
+  if (configured) return configured;
   return new URL(`${import.meta.env.BASE_URL}callback`, window.location.href).href;
 }
 
@@ -73,16 +111,25 @@ export const SPOTIFY_SCOPES = [
   'playlist-read-collaborative',
 ].join(' ');
 
-/** Accepts a ?client_id= URL parameter (for one-off shared-Client-ID links). */
+/**
+ * Accepts a ?client_id= URL parameter (for one-off shared-Client-ID links).
+ * Public deployments ignore it: visitors must use the shared app, and the
+ * parameter is still stripped from the address bar.
+ */
 export function consumeClientIdParam(): string | null {
   const url = new URL(window.location.href);
   const param = url.searchParams.get('client_id');
   if (!param) return null;
+
   url.searchParams.delete('client_id');
-  window.history.replaceState({}, '', url.origin + url.pathname + (url.searchParams.size ? `?${url.searchParams}` : ''));
-  if (CLIENT_ID_PATTERN.test(param)) {
-    setClientId(param);
-    return param;
+  const clean = `${url.origin}${url.pathname}${url.search}${url.hash}`;
+  if (clean !== window.location.href) {
+    window.history.replaceState({}, '', clean);
   }
-  return null;
+
+  if (!allowPersonalSources()) return null;
+  if (param.length > 100) return null;
+  const value = param.trim();
+  if (!CLIENT_ID_PATTERN.test(value) || !setClientId(value)) return null;
+  return value;
 }

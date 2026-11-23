@@ -88,6 +88,11 @@ input {
   display: none !important;
 }
 
+/* Install controls are injected only while an install route is available. */
+.install-slot {
+  display: contents;
+}
+
 .icon {
   display: block;
   flex-shrink: 0;

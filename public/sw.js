@@ -2,7 +2,7 @@
    Navigation is network-first so a new deployment appears immediately; hashed
    Vite assets are cached after their first fetch. YouTube, Spotify and lyrics
    requests are never intercepted. */
-const VERSION = 'solo-shell-v4';
+const VERSION = 'solo-shell-v5';
 const CORE = [
   '/',
   '/index.html',
@@ -61,7 +61,12 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (response.ok) {
+          const contentType = response.headers.get('content-type') ?? '';
+          if (
+            response.ok &&
+            response.type === 'basic' &&
+            contentType.toLowerCase().includes('text/html')
+          ) {
             const copy = response.clone();
             void caches.open(VERSION).then((cache) => cache.put('/index.html', copy));
           }
@@ -88,7 +93,13 @@ self.addEventListener('fetch', (event) => {
       if (cached) return cached;
       try {
         const response = await fetch(request);
-        if (response.ok && (url.pathname.startsWith('/assets/') || url.pathname.startsWith('/icons/') || url.pathname.endsWith('.svg'))) {
+        if (
+          response.ok &&
+          response.type === 'basic' &&
+          (url.pathname.startsWith('/assets/') ||
+            url.pathname.startsWith('/icons/') ||
+            url.pathname.endsWith('.svg'))
+        ) {
           void cache.put(request, response.clone());
         }
         return response;

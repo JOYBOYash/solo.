@@ -9,6 +9,7 @@
 
 import type { YouTubeTrack } from './playback';
 import { allowPersonalSources } from './deployment';
+import { httpsUrl, number, text, youtubeVideoId } from './security';
 
 const KEY_STORAGE = 'solo.youtubeKey';
 const KEY_PREFIX = 'AIza';
@@ -34,9 +35,15 @@ export class YouTubeApiError extends Error {
   }
 }
 
+/** Google API keys start with AIza and are about 39 characters long. */
+export function looksLikeYouTubeKey(key: string): boolean {
+  const value = key.trim();
+  return value.startsWith(KEY_PREFIX) && value.length >= 35 && value.length <= 60;
+}
+
 /** The shared key compiled into this deployment, if one is configured. */
 export function deploymentYouTubeKey(): string | null {
-  return ENV_KEY || null;
+  return looksLikeYouTubeKey(ENV_KEY) ? ENV_KEY : null;
 }
 
 export function hasDeploymentYouTubeKey(): boolean {
@@ -46,7 +53,7 @@ export function hasDeploymentYouTubeKey(): boolean {
 function storedYouTubeKey(): string | null {
   try {
     const key = localStorage.getItem(KEY_STORAGE)?.trim() ?? '';
-    return key ? key : null;
+    return looksLikeYouTubeKey(key) ? key : null;
   } catch {
     return null;
   }
@@ -62,17 +69,24 @@ export function hasYouTubeKey(): boolean {
   return Boolean(getYouTubeKey());
 }
 
-export function setYouTubeKey(key: string): void {
-  localStorage.setItem(KEY_STORAGE, key.trim());
+/** Store a browser key. Returns false when the value does not look valid. */
+export function setYouTubeKey(key: string): boolean {
+  const value = key.trim();
+  if (!looksLikeYouTubeKey(value)) return false;
+  try {
+    localStorage.setItem(KEY_STORAGE, value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function clearYouTubeKey(): void {
-  localStorage.removeItem(KEY_STORAGE);
-}
-
-/** Google API keys start with AIza and are 39 characters long. */
-export function looksLikeYouTubeKey(key: string): boolean {
-  return key.startsWith(KEY_PREFIX) && key.length >= 35 && key.length <= 60;
+  try {
+    localStorage.removeItem(KEY_STORAGE);
+  } catch {
+    /* storage disabled */
+  }
 }
 
 interface ApiErrorPayload {
@@ -100,8 +114,8 @@ interface VideoItem {
 }
 
 function friendlyError(status: number, payload: ApiErrorPayload): YouTubeApiError {
-  const reason = payload.error?.errors?.[0]?.reason ?? '';
-  const raw = payload.error?.message ?? '';
+  const reason = text(payload.error?.errors?.[0]?.reason, 80);
+  const raw = text(payload.error?.message, 200);
   const shared = hasDeploymentYouTubeKey();
 
   if (
@@ -172,10 +186,17 @@ function friendlyError(status: number, payload: ApiErrorPayload): YouTubeApiErro
       reason,
     );
   }
-  return new YouTubeApiError(raw || 'YouTube could not complete the request. Try again.', status, reason);
+  return new YouTubeApiError(
+    raw || 'YouTube could not complete the request. Try again.',
+    status,
+    reason,
+  );
 }
 
 async function api<T>(path: string, params: Record<string, string>): Promise<T> {
+  if (!/^[a-z]+$/.test(path)) {
+    throw new YouTubeApiError('Invalid YouTube request.', 0, 'invalidRequest');
+  }
   const key = getYouTubeKey();
   if (!key) {
     throw new YouTubeApiError('Add your YouTube API key to search for music.', 401, 'missingKey');
@@ -189,7 +210,18 @@ async function api<T>(path: string, params: Record<string, string>): Promise<T> 
 
   let response: Response;
   try {
-    response = await fetch(url);
+    response = await fetch(url, {
+      cache: 'no-store',
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      signal: (() => {
+        try {
+          return AbortSignal.timeout(15_000);
+        } catch {
+          return undefined;
+        }
+      })(),
+    });
   } catch {
     throw new YouTubeApiError(
       'Could not reach YouTube. Check your connection or content blocker, then try again.',
@@ -199,20 +231,55 @@ async function api<T>(path: string, params: Record<string, string>): Promise<T> 
   if (!response.ok) {
     let payload: ApiErrorPayload = {};
     try {
-      payload = (await response.json()) as ApiErrorPayload;
+      const data: unknown = await response.json();
+      if (typeof data === 'object' && data !== null) payload = data as ApiErrorPayload;
     } catch {
       /* non-JSON error body */
     }
     throw friendlyError(response.status, payload);
   }
 
-  return (await response.json()) as T;
+  try {
+    return (await response.json()) as T;
+  } catch {
+    throw new YouTubeApiError('YouTube returned an unexpected response. Try again.');
+  }
 }
 
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+};
+
+/**
+ * Decode the small HTML entity set YouTube uses in titles. This deliberately
+ * does not use innerHTML: entity-looking text is inert data, never markup.
+ */
 function decodeEntities(value: string): string {
-  const textarea = document.createElement('textarea');
-  textarea.innerHTML = value;
-  return textarea.value;
+  return value
+    .slice(0, 5000)
+    .replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, entity: string) => {
+      if (entity.startsWith('#')) {
+        const hex = entity[1]?.toLowerCase() === 'x';
+        const code = Number.parseInt(entity.slice(hex ? 2 : 1), hex ? 16 : 10);
+        if (
+          !Number.isInteger(code) ||
+          code <= 0 ||
+          code > 0x10ffff ||
+          (code >= 0xd800 && code <= 0xdfff) ||
+          (code < 0x20 && code !== 0x09 && code !== 0x0a)
+        ) {
+          return '';
+        }
+        return String.fromCodePoint(code);
+      }
+      return NAMED_ENTITIES[entity.toLowerCase()] ?? match;
+    })
+    .slice(0, 300);
 }
 
 function cleanChannel(name: string): string {
@@ -228,30 +295,34 @@ export function parseYouTubeDuration(value: string | undefined): number {
   const match = /^P(?:(\d+)D)?T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/.exec(value);
   if (!match) return 0;
   const [, days, hours, minutes, seconds] = match;
-  return Math.round(
-    (Number(days ?? 0) * 86400 +
-      Number(hours ?? 0) * 3600 +
-      Number(minutes ?? 0) * 60 +
-      Number(seconds ?? 0)) *
-      1000,
-  );
+  const ms =
+    Number(days ?? 0) * 86400 +
+    Number(hours ?? 0) * 3600 +
+    Number(minutes ?? 0) * 60 +
+    Number(seconds ?? 0);
+  return Math.round(number(ms * 1000, 0, 0, 86_400_000));
 }
 
 function toTrack(item: VideoItem | SearchItem, fallbackId?: string): YouTubeTrack | null {
-  const id = ('id' in item && typeof item.id === 'string' ? item.id : undefined) ?? fallbackId ?? '';
+  const rawId = 'id' in item && typeof item.id === 'string' ? item.id : fallbackId;
+  const id = youtubeVideoId(rawId);
   const snippet = item.snippet;
-  if (!id || !snippet?.title) return null;
-  const thumbs = snippet.thumbnails ?? {};
-  const artworkUrl =
+  const title = text(snippet?.title, 300);
+  if (!id || !title) return null;
+
+  const thumbs = snippet?.thumbnails ?? {};
+  const candidate =
     thumbs.maxres?.url ??
     thumbs.high?.url ??
     thumbs.medium?.url ??
-    thumbs.default?.url ??
-    `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+    thumbs.default?.url;
+  const artworkUrl =
+    httpsUrl(candidate) ?? `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+
   return {
     id,
-    name: decodeEntities(snippet.title),
-    artist: cleanChannel(snippet.channelTitle ?? 'YouTube'),
+    name: decodeEntities(title),
+    artist: cleanChannel(text(snippet?.channelTitle, 200) || 'YouTube'),
     artworkUrl,
     durationMs: 'contentDetails' in item ? parseYouTubeDuration(item.contentDetails?.duration) : 0,
   };
@@ -267,30 +338,38 @@ async function withDetails(tracks: YouTubeTrack[]): Promise<YouTubeTrack[]> {
     maxResults: '50',
   });
   const byId = new Map<string, VideoItem>();
-  for (const item of details.items ?? []) {
-    if (item.id) byId.set(item.id, item);
+  for (const item of Array.isArray(details.items) ? details.items : []) {
+    const id = youtubeVideoId(item.id);
+    if (id) byId.set(id, item);
   }
   const usable: YouTubeTrack[] = [];
   for (const track of tracks) {
     const item = byId.get(track.id);
     if (item?.status?.embeddable === false) continue;
     if (item?.status?.privacyStatus && item.status.privacyStatus !== 'public') continue;
-    usable.push({ ...track, durationMs: parseYouTubeDuration(item?.contentDetails?.duration) || track.durationMs });
+    usable.push({
+      ...track,
+      durationMs:
+        parseYouTubeDuration(item?.contentDetails?.duration) || track.durationMs,
+    });
   }
   return usable;
 }
 
 export async function searchYouTube(query: string, limit = 24): Promise<YouTubeTrack[]> {
+  const q = text(query, 200);
+  if (!q) return [];
   const result = await api<{ items?: SearchItem[] }>('search', {
     part: 'snippet',
     type: 'video',
     videoCategoryId: '10',
     videoEmbeddable: 'true',
-    maxResults: String(Math.min(50, Math.max(1, limit))),
-    q: query,
-    relevanceLanguage: navigator.language?.split('-')[0] ?? 'en',
+    maxResults: String(Math.min(50, Math.max(1, Math.floor(number(limit, 24, 1, 50))))),
+    q,
+    relevanceLanguage: text(navigator.language?.split('-')[0], 12) || 'en',
   });
-  const tracks = (result.items ?? [])
+  const tracks = (Array.isArray(result.items) ? result.items : [])
+    .slice(0, 50)
     .map((item) => toTrack(item, item.id?.videoId))
     .filter((track): track is YouTubeTrack => Boolean(track));
   return withDetails(tracks);
@@ -301,9 +380,10 @@ export async function trendingYouTube(limit = 24): Promise<YouTubeTrack[]> {
     part: 'snippet,contentDetails,status',
     chart: 'mostPopular',
     videoCategoryId: '10',
-    maxResults: String(Math.min(50, Math.max(1, limit))),
+    maxResults: String(Math.min(50, Math.max(1, Math.floor(number(limit, 24, 1, 50))))),
   });
-  return (result.items ?? [])
+  return (Array.isArray(result.items) ? result.items : [])
+    .slice(0, 50)
     .filter((item) => item.status?.embeddable !== false)
     .map((item) => toTrack(item))
     .filter((track): track is YouTubeTrack => Boolean(track));
