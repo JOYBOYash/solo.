@@ -90,6 +90,7 @@ async function request<T>(path: string, init?: RequestInit, retry = true): Promi
       headers,
       cache: 'no-store',
       credentials: 'omit',
+      redirect: 'error',
       referrerPolicy: 'no-referrer',
       signal: init?.signal ?? requestSignal(),
     });

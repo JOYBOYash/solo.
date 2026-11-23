@@ -213,6 +213,7 @@ async function api<T>(path: string, params: Record<string, string>): Promise<T> 
     response = await fetch(url, {
       cache: 'no-store',
       credentials: 'omit',
+      redirect: 'error',
       referrerPolicy: 'no-referrer',
       signal: (() => {
         try {

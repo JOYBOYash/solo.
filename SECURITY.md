@@ -73,8 +73,10 @@ by itself receive another visitor's tokens.
 - OAuth material is removed from the address bar and history with
   `history.replaceState`.
 - Token requests use `cache: 'no-store'`, `credentials: 'omit'`,
-  `referrerPolicy: 'no-referrer'`, a 20-second timeout, and return only
-  `application/x-www-form-urlencoded` bodies.
+  `redirect: 'error'`, `referrerPolicy: 'no-referrer'`, a 20-second timeout,
+  and return only `application/x-www-form-urlencoded` bodies. Refusing
+  redirects keeps the authorization code, PKCE verifier, and refresh token
+  from being replayed to a different endpoint.
 - Access/refresh tokens must be bounded URL-safe strings; expiry must be a
   finite, plausible timestamp. Corrupt records are deleted instead of trusted.
 - Concurrent refreshes share one request, because Spotify rotates refresh
@@ -90,8 +92,8 @@ by itself receive another visitor's tokens.
   URLs, artist counts, track/playlist counts, durations, and search totals.
 - Playback URIs, playlist IDs, track IDs, and Connect device IDs are pattern
   checked before they are sent back to Spotify.
-- API requests use `no-store`, omit credentials, send no referrer, and time out
-  after 15 seconds.
+- API requests use `no-store`, omit credentials, reject redirects, send no
+  referrer, and time out after 15 seconds.
 - Spotify error text is length-capped before it is shown to the visitor.
 
 ### YouTube (`src/lib/youtube.ts`, `src/lib/youtube-player.ts`)
@@ -103,7 +105,8 @@ by itself receive another visitor's tokens.
 - API responses are rebuilt into `YouTubeTrack` objects. Titles are decoded with
   a small, manual entity decoder, never by parsing HTML.
 - Embeddability and privacy status are checked before a video is queued.
-- API requests omit credentials/referrer, are not cached, and time out after 15
+- API requests omit credentials/referrer, reject redirects (so the key is never
+  forwarded to another endpoint), are not cached, and time out after 15
   seconds.
 - The official IFrame player is only given validated video IDs.
 
@@ -176,6 +179,8 @@ DevTools.
   cannot replace the app shell.
 - Hashed Vite assets, icons, and SVG files are cached after a successful fetch.
 - The shell cache is versioned; a new version cleans the old cache.
+- Service-worker updates use `updateViaCache: 'none'`, so a security fix is not
+  delayed by a cached worker script.
 - Install UI is rendered only when the browser exposes an install route, and it
   disappears after `appinstalled`, in standalone display modes, on iOS
   standalone, and on later visits using a persisted installed marker.
@@ -188,7 +193,8 @@ DevTools.
   shared YouTube key is supplied only through the build environment.
 - Public production builds set `__SOLO_ALLOW_PERSONAL_KEYS__` to `false`: no
   credential forms, stored personal keys are ignored, and `?client_id=` is
-  stripped but not honoured.
+  stripped but not honoured. If a build ever omits the flag, the runtime treats
+  it as public (fail closed) rather than exposing credential forms.
 - Invalid shared credentials produce a build warning and a clean unavailable
   state instead of exposing a setup form.
 - The app has no runtime npm dependencies, keeping the client bundle small and

@@ -276,6 +276,7 @@ export async function handleCallbackIfPresent(): Promise<boolean> {
       body: body.toString(),
       cache: 'no-store',
       credentials: 'omit',
+      redirect: 'error',
       referrerPolicy: 'no-referrer',
       signal: requestSignal(),
     });
@@ -347,6 +348,7 @@ export async function ensureToken(force = false): Promise<string> {
         body: body.toString(),
         cache: 'no-store',
         credentials: 'omit',
+        redirect: 'error',
         referrerPolicy: 'no-referrer',
         signal: requestSignal(),
       });
