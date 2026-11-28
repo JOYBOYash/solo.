@@ -15,7 +15,7 @@ import type {
 } from './playback';
 import { youtubeVideoId } from './security';
 
-interface YTPlayer {
+export interface YTPlayer {
   playVideo(): void;
   pauseVideo(): void;
   seekTo(seconds: number, allowSeekAhead: boolean): void;
@@ -24,19 +24,20 @@ interface YTPlayer {
   getCurrentTime(): number;
   getDuration(): number;
   getPlayerState(): number;
-  loadVideoById(videoId: string): void;
+  loadVideoById(videoId: string | { videoId: string; startSeconds?: number }): void;
+  cueVideoById(options: { videoId: string; startSeconds?: number }): void;
   destroy(): void;
 }
 
-interface YTStateChangeEvent {
+export interface YTStateChangeEvent {
   data: number;
 }
 
-interface YTErrorEvent {
+export interface YTErrorEvent {
   data: number;
 }
 
-interface YTNamespace {
+export interface YTNamespace {
   Player: new (
     element: HTMLElement,
     options: {
@@ -79,7 +80,8 @@ const STATE = {
 
 let apiPromise: Promise<YTNamespace> | null = null;
 
-function loadIframeApi(): Promise<YTNamespace> {
+/** Load the official IFrame API once and share it with every player. */
+export function loadIframeApi(): Promise<YTNamespace> {
   if (window.YT?.Player) return Promise.resolve(window.YT);
   if (apiPromise) return apiPromise;
 

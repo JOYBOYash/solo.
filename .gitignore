@@ -13,3 +13,5 @@ dist
 *.pem
 *.p12
 *.pfx
+# Local OpenCode session exports — never part of the app or its public repo.
+solo.json

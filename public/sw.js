@@ -1,8 +1,8 @@
 /* Solo service worker — an offline app shell, no third-party caching.
    Navigation is network-first so a new deployment appears immediately; hashed
-   Vite assets are cached after their first fetch. YouTube, Spotify and lyrics
-   requests are never intercepted. */
-const VERSION = 'solo-shell-v5';
+   Vite assets are cached after their first fetch. API, YouTube, Spotify and
+   lyrics requests are never intercepted. */
+const VERSION = 'solo-shell-v6';
 const CORE = [
   '/',
   '/index.html',
@@ -56,6 +56,10 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+
+  // Room state and YouTube results are live, private and rate limited. They
+  // must always reach the network, never the offline shell cache.
+  if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(

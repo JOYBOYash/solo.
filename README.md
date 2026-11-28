@@ -6,13 +6,13 @@ up — a duet, solo.
 
 Two sources, both played by their official web players:
 
-- **YouTube** — free. Search and trending with a shared Google Data API key
-  supplied by the deployment, so visitors need no setup or account.
+- **YouTube** — free. Search and trending run through Solo's server proxy, so
+  the Google API key never reaches the browser and visitors need no setup.
 - **Spotify** — optional. Your playlists with a shared Spotify app Client ID and
   a Premium account.
 
-No backend and no database. The Spotify Client ID is public by design (PKCE),
-and the YouTube key is shared from the build environment.
+There is also **Listen Together**: a shared room where friends add YouTube songs
+to one first-in, first-out queue and sing in turn.
 
 ```
 ┌──────────────────────────────────────────────────────────┐
@@ -41,6 +41,9 @@ and the YouTube key is shared from the build environment.
   explicit take recorder.
 - **Studio takes** — record your microphone plus the song into one file on your
   device. Nothing is uploaded.
+- **Listen Together** — pick a name, create or join a room, add YouTube songs,
+  and let the server run the queue in order. The host controls play/pause/skip;
+  every screen follows the same clock.
 - **Installable PWA** — manifest, icons, offline shell and the browser's native
   install prompt.
 - **Setup guides** — short in-app modals plus full articles at `#/guides`,
@@ -54,15 +57,45 @@ tapped into the Web Audio API, so Solo controls the duet with each player's
 this browser tab instead. No vocals are removed and no stream is modified — you
 always sing *with* the record, and the record sings back when you rest.
 
+## Architecture
+
+```
+Browser (Vite + TypeScript SPA)
+  ├─ Spotify Web Playback SDK     PKCE, public Client ID only
+  ├─ YouTube IFrame Player        official embedded player
+  └─ /api/youtube/*  /api/together/*
+         │
+         ▼
+Vercel Edge Functions (api/)
+  ├─ same-origin checks, JSON limits, rate limits
+  ├─ HMAC identities and room-token hashes
+  ├─ YouTube proxy + short-lived result cache
+  └─ Listen Together room/queue/playback state
+         │
+         ├── Upstash Redis or Vercel KV (REST)
+         └── YouTube Data API v3 (server key)
+```
+
+The browser never receives the shared YouTube key. Server secrets and the
+database live only in the deployment environment. A public build also never
+shows a credential form: a missing source becomes a clean unavailable state.
+
+Production **fails closed**. If `SOLO_SERVER_SECRET`, the Redis/KV connection or
+`YOUTUBE_API_KEY` is missing, the affected API returns `503` instead of falling
+back to an insecure in-memory store. The in-memory store exists only for
+loopback development.
+
 ## Requirements
 
 - **Node.js 20.19+ / 22+** for local development.
 - **A modern browser.** Chrome or Edge on desktop for Studio recording.
-- **YouTube mode:** a Google Cloud project with the YouTube Data API v3 enabled
-  and an API key. The deployment supplies one shared key so visitors need no
-  setup. The free daily quota is 10,000 units; a search costs 100 and trending
-  costs 1, so the shared key supports roughly 100 searches a day. For heavier
-  traffic, request a quota increase from Google or lean on Spotify.
+- **For a public deployment:** a Vercel project, an Upstash Redis database (or
+  Vercel KV), a Google Cloud API key with YouTube Data API v3 enabled, and a
+  long random `SOLO_SERVER_SECRET`.
+- **YouTube mode:** a Google Cloud project with the YouTube Data API v3 enabled.
+  The free daily quota is 10,000 units; a search costs about 101 units and
+  trending costs 1. Solo caches search results for an hour and trending for
+  30 minutes to stay inside it.
 - **Spotify mode:** a Spotify developer app Client ID, your account on the app's
   User Management allowlist in Development Mode, and Spotify Premium for
   playback. No client secret is used.
@@ -71,107 +104,195 @@ always sing *with* the record, and the record sings back when you rest.
 
 ```bash
 npm install
+copy .env.example .env.local
 npm run dev
 ```
 
 Open **http://127.0.0.1:5173**. Spotify only accepts loopback IP redirect URIs,
 so use `127.0.0.1` rather than `localhost` if you plan to connect Spotify.
 
-No environment variables are required for local development. `npm run dev` is a
-development build, so it offers the bring-your-own-key and
-bring-your-own-Client-ID setup screens. A production build behaves differently:
-it never asks visitors for credentials and only shows the sources configured at
-build time.
+`npm run dev` serves the real API through a Vite middleware: `/api/youtube/*`
+and `/api/together/*` run against the same TypeScript handlers as production.
+Local development uses an in-memory store and a random per-process secret, so
+Listen Together works without any configuration.
 
-To give a local production build shared, ready-to-use sources, run:
+For local YouTube search through the proxy, set these in `.env.local`:
 
-```bash
-copy .env.example .env.local
-# then set VITE_YOUTUBE_API_KEY=your-google-api-key
-# and/or VITE_SPOTIFY_CLIENT_ID=your-32-character-client-id
-npm run build
-npm run preview
+```dotenv
+YOUTUBE_API_KEY=your-google-api-key
+VITE_YOUTUBE_PROXY=1
 ```
 
-Supported names are `VITE_YOUTUBE_API_KEY`, `YOUTUBE_API_KEY`,
-`GOOGLE_API_KEY` and `YT_API_KEY` for YouTube, plus `VITE_SPOTIFY_CLIENT_ID` and
-`SPOTIFY_CLIENT_ID` for Spotify. The `VITE_`-less aliases are useful on hosts
-such as Vercel. Everything is compiled at build time, so restart the dev server
-or rebuild after changing a value.
+Without `VITE_YOUTUBE_PROXY`, a development build offers the bring-your-own-key
+screen instead. Either way, the browser never sees a key in a production build.
 
-The YouTube key is inlined into the static bundle, so treat it as public and
-restrict it to your website and the YouTube Data API v3. Its free quota is
-shared by every visitor. `VITE_SPOTIFY_REDIRECT_URI` is only needed when the
-public URL differs from the browser's origin. Quote it in `.env.local` when the
-value contains `#`. Never add a Spotify client secret.
+`npm run preview` serves the built static shell only. It does **not** run the
+API; use `npm run dev` or `vercel dev` when you need `/api/*`.
 
-A self-hosted production copy can opt back into visitor-supplied credentials
-with `VITE_ALLOW_PERSONAL_KEYS=1`. Leave that unset for a public launch.
+### Scripts
+
+| Command | What it does |
+| --- | --- |
+| `npm run dev` | Vite dev server + local API on `127.0.0.1:5173` |
+| `npm run typecheck` | TypeScript check for `src/`, `api/` and the Vite config |
+| `npm run build` | Type-check and build the production bundle into `dist/` |
+| `npm run preview` | Static preview of `dist/` on `127.0.0.1:4173` (no API) |
 
 ## Deploy on Vercel
 
-Solo is a fully static SPA.
+Solo targets **Vercel Edge Functions + Upstash Redis** (or Vercel KV). The `api/`
+folder is detected automatically; no framework adapter is needed.
 
-1. Push the repository to GitHub.
-2. In Vercel, **Add New → Project** and import it.
-3. Confirm **Framework preset: Vite**, **Build command: `npm run build`**,
-   **Output directory: `dist`**.
-4. Before the first deploy, open **Settings → Environment Variables** and add:
-   - `VITE_YOUTUBE_API_KEY` (or `YOUTUBE_API_KEY`) — shared YouTube source.
-   - `VITE_SPOTIFY_CLIENT_ID` (or `SPOTIFY_CLIENT_ID`) — shared Spotify app.
-   Set both for **Production** (and **Preview** if you use preview URLs).
-5. Deploy. `vercel.json` rewrites unknown paths to `index.html`, so `/callback`
-   works as an SPA route.
+1. **Create the database.** In Upstash, create a Redis database and copy its
+   REST URL and REST token. Or create a Vercel KV store and connect it to the
+   project, which supplies `KV_REST_API_URL` and `KV_REST_API_TOKEN`.
+2. **Import the repository** in Vercel. Framework preset **Vite**, build command
+   `npm run build`, output directory `dist`.
+3. **Add environment variables** under **Settings → Environment Variables** for
+   Production (and Preview if you use preview URLs):
 
-Environment variables are baked into the bundle. After changing one, trigger a
-new deployment — editing the variable alone does not update the live site.
-Visitors never see a key form in a production build. A missing source shows a
-clean unavailable state, and the browser console names the variable to add.
-Add `https://your-domain/callback` to your Spotify app's Redirect URIs, and add
-every singing account to User Management while the app is in Development Mode.
-`VITE_ALLOW_PERSONAL_KEYS=1` restores visitor-supplied keys for a self-hosted
-build, but should stay unset on a public deployment.
+   | Name | Kind | Required | Purpose |
+   | --- | --- | --- | --- |
+   | `YOUTUBE_API_KEY` | server | yes | Google key for the server proxy |
+   | `SOLO_SERVER_SECRET` | server | yes | ≥32 random chars; HMAC pepper |
+   | `UPSTASH_REDIS_REST_URL` | server | yes* | Redis REST endpoint |
+   | `UPSTASH_REDIS_REST_TOKEN` | server | yes* | Redis REST token |
+   | `KV_REST_API_URL` / `KV_REST_API_TOKEN` | server | yes* | Vercel KV alternative |
+   | `VITE_SPOTIFY_CLIENT_ID` | build | optional | shared Spotify app |
+   | `VITE_SPOTIFY_REDIRECT_URI` | build | optional | exact OAuth callback |
+   | `YOUTUBE_DAILY_UNIT_BUDGET` | server | optional | default `9500` |
+   | `SOLO_ALLOWED_ORIGINS` | server | optional | extra HTTPS origins |
+
+   \* Set one database pair. Never set both.
+
+   Generate the secret with `openssl rand -base64 48`. Changing it invalidates
+   every live room and rate-limit bucket, so set it once and keep it stable.
+4. **Deploy.** `vercel.json` rewrites unknown paths to `index.html` but excludes
+   `/api/`, so functions and the SPA can coexist. It also serves the CSP and
+   security headers.
+5. **Register the Spotify redirect URI**: `https://your-domain/callback`. Add
+   every singing account under **User Management** while the app is in
+   Development Mode.
+6. **Verify the API** with `https://your-domain/api/youtube/trending`. A working
+   deployment returns `{"tracks":[...]}`. `503 not_configured` means a server
+   variable is missing; `429` means the request hit a protection limit.
+
+`VITE_*` values are compiled into the bundle. After changing one, trigger a new
+deployment — editing the variable alone does not update the live site. Server
+values are read at request time, so they can be rotated without a rebuild
+(except `SOLO_SERVER_SECRET`, which invalidates sessions).
+
+A public build hides credential forms. `VITE_ALLOW_PERSONAL_KEYS=1` restores
+visitor-supplied keys for a self-hosted copy, but it should stay unset on the
+public deployment. Static hosts can serve the shell, but Listen Together and the
+YouTube proxy need the Edge API.
+
+## Listen Together
+
+1. Open **Together** and choose a display name.
+2. **Create a room**, or enter a six-character code. Share the room link
+   (`#/together/CODE`).
+3. Anyone with the code can join while the room exists. Add a YouTube song by
+   pasting a link or searching.
+4. The queue is first-in, first-out. Each entry shows who picked it.
+5. The host controls **play**, **pause** and **skip**. Every client follows the
+   server's clock; when a song ends, the server advances even if no tab is open.
+6. Leaving is explicit. If the host leaves, the earliest remaining member
+   becomes host. The room ends when the last member leaves.
+
+Room limits:
+
+| Limit | Value |
+| --- | --- |
+| Members | 12 |
+| Queue entries | 50 |
+| Future picks per member | 10 |
+| Add cooldown | 4 seconds |
+| Idle lifetime | 12 hours |
+| Hard lifetime | 24 hours |
+
+Display names are 2–20 ASCII letters/numbers with at least one letter. Symbols
+and spaces are rejected, as are reserved names (`solo`, `host`, `admin`, …) and
+a list of abusive terms with common leetspeak and stretched spellings. The
+server repeats every check; the browser copy is only for instant feedback.
+
+A room link is an **invite**, not a password. Anyone who has the code can join
+while the room exists, so share it only with people you trust. Member tokens are
+random 32-byte bearer tokens kept in `sessionStorage` for that tab; the server
+stores only peppered hashes.
+
+## Protection and limits
+
+The shared YouTube quota is the scarce resource, so every YouTube-backed request
+passes the same guard:
+
+- **Per connection:** 12 requests/minute, 40 per 10 minutes, 150 per day.
+  Burst or sustained abuse blocks that address for about an hour. The daily cap
+  blocks until the Pacific-time quota reset.
+- **Global:** 30 YouTube requests/minute across everyone, with a short countdown
+  when the shared minute is full.
+- **Quota budget:** Solo reserves Google quota units before each upstream call
+  and stops at 9,500 units/day by default. An upstream quota error is
+  remembered until the next Pacific midnight.
+- **Cache:** identical searches are cached for an hour and trending for
+  30 minutes, so repeated queries do not spend quota.
+
+Listen Together has its own smaller limits: room creation 5 per 10 minutes per
+connection, joins 20 per 10 minutes, adds 30 per minute plus the per-member
+4-second cooldown, controls 30 per minute, removes 20 per minute, leaves 10 per
+minute, and polling 600 per minute.
+
+When a limit is hit, Solo shows a dedicated screen with a live countdown and a
+**Try again** button. A shared connection (school, office or carrier NAT) shares
+one limit, so a block can affect everyone behind it.
+
+Rate-limit identities are peppered HMACs of the client IP. The raw IP is never
+written to Redis. On Vercel the platform-controlled forwarding header is used;
+a self-hosted reverse proxy must overwrite `X-Forwarded-For`.
 
 ## Security
 
-Solo is a static app with no backend. The threat model, implemented controls,
-owner checklist, and accepted residual risks live in [SECURITY.md](SECURITY.md).
-Before a public launch, at minimum:
+The threat model, implemented controls, deployment checklist and accepted
+residual risks live in [SECURITY.md](SECURITY.md). Before a public launch, at
+minimum:
 
-- Restrict the shared YouTube key to your production website and YouTube Data
-  API v3, and set budget alerts. The key is public in the bundle; its quota is
-  the real limit.
-- Register the exact `https://your-domain/callback` redirect URI in Spotify and
+- Set `SOLO_SERVER_SECRET` to a long random value and keep it out of the bundle.
+- Connect Upstash/Vercel KV; a deployment without it fails closed.
+- Restrict the Google key to **YouTube Data API v3**, set budget alerts, and
+  keep it server-side. It is no longer public, so a website/referrer
+  restriction is not needed (and would break server calls).
+- Register the exact `https://your-domain/callback` Spotify redirect URI and
   never add a Client Secret. Apply for extended Spotify quota before opening the
   app beyond Development Mode.
-- Deploy the supplied `vercel.json`, `netlify.toml`, or `firebase.json` so the
-  CSP and security headers are served, and verify them on the live domain.
+- Deploy the supplied `vercel.json` so the CSP and security headers are served,
+  then verify them on the live domain.
 
-Spotify tokens live in `localStorage` because there is no backend. The app
-mitigates that with a strict CSP, no HTML injection sinks, and runtime
-validation, but a backend with `HttpOnly` cookies would be the stronger design.
+Spotify tokens live in `localStorage` because Spotify playback is a browser
+integration with no Solo account. The app mitigates that with a strict CSP, no
+HTML injection sinks, and runtime validation, but a backend with `HttpOnly`
+cookies would be the stronger design for a first-party account system.
 
 ## Keys and setup
 
 ### YouTube
 
-Visitors need no key. Set `VITE_YOUTUBE_API_KEY` (or `YOUTUBE_API_KEY`) in
-`.env.local` or your host's environment and rebuild. Solo then shows the
-ready-to-use YouTube screen with no setup form, and the guide at
-`#/guides/youtube` becomes a three-step singing guide.
+Visitors need no key. Set `YOUTUBE_API_KEY` in the deployment environment and
+deploy the API. Solo then shows the ready-to-use YouTube screen with no setup
+form, and the guide at `#/guides/youtube` becomes a three-step singing guide.
 
-The key is public in the static bundle. Restrict it in
-[Google Cloud Console](https://console.cloud.google.com/) to **Websites** (your
-production domain plus `http://localhost:5173`) and to **YouTube Data API v3**.
-Its free quota is shared by every visitor: about 100 searches a day, while the
-trending shelf costs far less thanks to a `videos.list` call at 1 unit.
+The key is server-only. Restrict it in
+[Google Cloud Console](https://console.cloud.google.com/) to **YouTube Data API
+v3** and set a quota/budget alert. Its free quota is shared by every visitor:
+about 90–100 searches a day, while trending costs far less thanks to a
+`videos.list` call at 1 unit.
 
-Quota errors, disabled APIs and website restrictions produce friendly messages
+Quota errors, disabled APIs and upstream failures produce friendly messages
 without asking visitors to change a key they never entered. If a production
 build has no key, YouTube shows an unavailable state instead of a key form.
 
 A self-hosted production copy can restore the browser-stored key screen with
-`VITE_ALLOW_PERSONAL_KEYS=1` at build time. Development builds always allow it.
+`VITE_ALLOW_PERSONAL_KEYS=1` at build time. Development builds allow it by
+default unless `VITE_YOUTUBE_PROXY=1` is set.
 
 #### What the shared key can and cannot see
 
@@ -296,33 +417,42 @@ window, iOS home-screen mode, or the persisted install marker), and shows them
 only while the browser reports an install route.
 
 The service worker caches the app shell and hashed Vite assets, so an installed
-Solo opens offline. YouTube search, Spotify playback and lyrics still need the
-network. Navigation is network-first, so a new deployment appears on the next
-online load.
+Solo opens offline. API calls, YouTube search, Spotify playback and lyrics still
+need the network. Navigation is network-first, so a new deployment appears on
+the next online load.
 
 ## Project layout
 
 ```
+api/
+  youtube/search.ts     GET /api/youtube/search
+  youtube/trending.ts   GET /api/youtube/trending
+  together/[...path].ts Listen Together catch-all
+  _lib/                 env, crypto, store, limits, rooms, YouTube proxy
+dev-api.ts              local Vite middleware for /api/*
 public/
   manifest.webmanifest  PWA manifest (standalone, icons, theme colour)
-  sw.js                 offline app-shell service worker
+  sw.js                 offline app-shell service worker (never caches /api/)
   icons/                generated 192/512/maskable + Apple touch icons
   Solo_*.svg            supplied logo variants
 src/
-  main.ts               boot, OAuth callback, guide hash routing, PWA init
-  ui.ts                 home, YouTube search, Spotify library, guides/modal
+  main.ts               boot, OAuth callback, guide/together hash routing, PWA init
+  ui.ts                 home, YouTube search, Spotify library, Together UI, guides
   room.ts               playback wiring, views, controls, recording
   store.ts              cross-screen state + persisted preferences
   dom.ts                DOM helpers, artwork/avatar placeholders, tinting
   icons.ts              inline SVG icon set (Lucide-style)
   style.css             base design system
-  minimal.css           minimal visual UI, guides and video dock
+  minimal.css           minimal visual UI, guides, Together and video dock
   lib/
     auth.ts             Authorization Code + PKCE (S256), token refresh
     api.ts              Spotify Web API client
     sdk.ts              Web Playback SDK loader + Spotify SoloPlayer bridge
-    youtube.ts          YouTube Data API client, shared + browser keys
+    youtube.ts          YouTube client (proxy-first, personal key on self-host)
     youtube-player.ts   official IFrame player + SoloPlayer bridge
+    together.ts         Together API client + response validation
+    together-player.ts  synced YouTube playback for a room
+    names.ts            shared display-name and room-code rules
     playback.ts         shared player/source/queue types
     duet.ts             ducking engine (auto + manual modes)
     mic.ts              microphone VAD and pitch detection
@@ -333,6 +463,7 @@ src/
     lrclib.ts           LRCLIB + lyrics.ovh lookup, scoring, LRC parser
     clean.ts            version-aware title/artist cleanup
     config.ts           Client ID storage, env defaults, redirect URI
+    deployment.ts       public vs self-hosted credential policy
     security.ts         runtime validation for untrusted external data
 ```
 
@@ -345,6 +476,9 @@ src/
 - YouTube playback uses the official IFrame Player API with `controls: 0`. The
   player remains visible in the room as the terms require. If autoplay is
   blocked, press **Play** once.
+- Listen Together fetches a video's title, channel, artwork and duration through
+  `videos.list` before adding it, so the queue is real data rather than whatever
+  a client claims.
 - Spotify search returns at most **10** results per request, so song search
   paginates with **Load more**. Since February 2026, playlist items are exposed
   only for playlists the user owns or collaborates on; followed playlists offer
@@ -358,10 +492,15 @@ src/
 
 | Symptom | Fix |
 | --- | --- |
-| YouTube says the API is disabled | The deployment's Google key needs **YouTube Data API v3** enabled. Self-hosted visitors can use their own key instead. |
-| YouTube key is rejected or restricted | If you run this copy, allow this website and the YouTube Data API v3 on the key. Visitors with a shared key cannot fix this; the owner must. |
-| YouTube quota exhausted | The shared free quota for today is spent. Try again after the Pacific-time reset, or paste a personal key on a self-hosted copy. |
-| A video will not play | The owner disabled embedding. Solo skips it automatically; pick another result. |
+| YouTube says the API is disabled | The deployment's Google key needs **YouTube Data API v3** enabled. |
+| YouTube key is rejected or restricted | If you run this copy, allow the YouTube Data API v3 on the server key. Visitors with a shared key cannot fix this; the owner must. |
+| YouTube quota exhausted | The shared free quota for today is spent. Wait for the Pacific-time reset, or use Spotify. |
+| A video will not play | The owner disabled embedding. Solo rejects it automatically; pick another result. |
+| "Listen Together is not available" | The deployment has no Redis/KV store. Set `UPSTASH_REDIS_REST_URL` and token, or the Vercel KV pair. |
+| "Room service is not configured" | `SOLO_SERVER_SECRET` is missing or shorter than 32 characters. Set a stable random value. |
+| A room code says it ended | Rooms expire after 12 hours idle or 24 hours total, and end when the last member leaves. Create a new one. |
+| Adding a song says it is unavailable | The video is private, blocked, or not embeddable. Pick another. |
+| The blocked screen counts down | Wait for it to reach zero and press **Try again**. Shared connections share one limit. |
 | Spotify `INVALID_CLIENT` / redirect mismatch | The dashboard redirect URI must match Solo's exactly, including scheme and no trailing slash. |
 | Spotify 403 / user not found | Add the account email under **User Management** in the Spotify app, and use a Premium account for playback. |
 | Connect screen keeps asking for a Client ID | `VITE_SPOTIFY_CLIENT_ID` is empty or invalid, or the local key was cleared. Paste a 32-character Client ID. |
@@ -372,7 +511,7 @@ src/
 | Auto mode misses quiet singing | Raise **Mic sensitivity**, press **Calibrate room** in silence, or use Manual mode. |
 | App ducks constantly on speakers | Use headphones, lower mic sensitivity, or switch to Manual. |
 | "Install app" does nothing | Visit online once, then use the browser's install menu. On iOS use Share → **Add to Home Screen**. |
-| Installed app shows an old version | Reopen it online once; navigation is network-first and updates automatically. |
+| Installed app shows an old version | Reopen it online once; navigation is network-first and the service worker updates without a stale cache. |
 
 ## Fair-use notes
 

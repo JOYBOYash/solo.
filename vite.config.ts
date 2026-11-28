@@ -1,16 +1,10 @@
 import { defineConfig, loadEnv, type Plugin } from 'vite';
-
-const YOUTUBE_KEY_NAMES = [
-  'VITE_YOUTUBE_API_KEY',
-  'YOUTUBE_API_KEY',
-  'GOOGLE_API_KEY',
-  'YT_API_KEY',
-];
+import { devApi } from './dev-api';
 
 const SPOTIFY_ID_NAMES = ['VITE_SPOTIFY_CLIENT_ID', 'SPOTIFY_CLIENT_ID'];
 
-// Keep this list in sync with vercel.json, netlify.toml, firebase.json and
-// SECURITY.md. Only known playback, artwork, lyrics and font hosts are allowed.
+// Keep this list in sync with vercel.json and SECURITY.md. Only known
+// playback, artwork, lyrics and font hosts are allowed.
 const CSP_DIRECTIVES = [
   "default-src 'self'",
   "base-uri 'none'",
@@ -62,8 +56,27 @@ function firstValue(env: Record<string, string>, names: string[]): string {
   return '';
 }
 
-function looksLikeYouTubeKey(key: string): boolean {
-  return key.startsWith('AIza') && key.length >= 35 && key.length <= 60;
+// `loadEnv` only exposes VITE_ values to the client and does not populate
+// process.env. The local API reads process.env, so copy the server-only keys
+// from .env.local when they are not already set in the shell.
+const SERVER_ENV_NAMES = [
+  'YOUTUBE_API_KEY',
+  'SOLO_SERVER_SECRET',
+  'UPSTASH_REDIS_REST_URL',
+  'UPSTASH_REDIS_REST_TOKEN',
+  'KV_REST_API_URL',
+  'KV_REST_API_TOKEN',
+  'SOLO_REDIS_REST_URL',
+  'SOLO_REDIS_REST_TOKEN',
+  'YOUTUBE_DAILY_UNIT_BUDGET',
+  'SOLO_ALLOWED_ORIGINS',
+];
+
+function applyServerEnv(env: Record<string, string>): void {
+  for (const name of SERVER_ENV_NAMES) {
+    const value = (env[name] ?? '').trim();
+    if (value && !process.env[name]) process.env[name] = value;
+  }
 }
 
 function looksLikeRedirectUri(value: string): boolean {
@@ -85,7 +98,7 @@ function looksLikeRedirectUri(value: string): boolean {
 // match with the URI registered in the developer dashboard.
 export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
-  const youtubeKey = firstValue(env, YOUTUBE_KEY_NAMES);
+  applyServerEnv(env);
   const spotifyClientId = firstValue(env, SPOTIFY_ID_NAMES);
   const allowPersonalKeys =
     mode !== 'production' || env.VITE_ALLOW_PERSONAL_KEYS === '1';
@@ -93,18 +106,6 @@ export default defineConfig(({ command, mode }) => {
   // bundle, so configuration warnings belong to the build only.
   const buildingProduction = command === 'build' && mode === 'production';
 
-  if (buildingProduction && !youtubeKey && !allowPersonalKeys) {
-    console.warn(
-      '\n[solo] No shared YouTube key found. Set VITE_YOUTUBE_API_KEY (or YOUTUBE_API_KEY) ' +
-        'in the hosting environment and redeploy. Public builds will not ask visitors for a key.\n',
-    );
-  }
-  if (buildingProduction && youtubeKey && !looksLikeYouTubeKey(youtubeKey)) {
-    console.warn(
-      '\n[solo] The shared YouTube key does not look like a Google API key (AIza…). ' +
-        'YouTube will be unavailable until it is fixed.\n',
-    );
-  }
   if (buildingProduction && !spotifyClientId && !allowPersonalKeys) {
     console.warn(
       '\n[solo] No shared Spotify Client ID found. Set VITE_SPOTIFY_CLIENT_ID ' +
@@ -128,7 +129,6 @@ export default defineConfig(({ command, mode }) => {
 
   return {
     define: {
-      __SOLO_YOUTUBE_API_KEY__: JSON.stringify(youtubeKey),
       __SOLO_SPOTIFY_CLIENT_ID__: JSON.stringify(spotifyClientId),
       __SOLO_ALLOW_PERSONAL_KEYS__: JSON.stringify(allowPersonalKeys),
     },
@@ -139,7 +139,7 @@ export default defineConfig(({ command, mode }) => {
     esbuild: {
       legalComments: 'none',
     },
-    plugins: [cspMetaPlugin()],
+    plugins: [cspMetaPlugin(), devApi()],
     server: {
       host: '127.0.0.1',
       port: 5173,

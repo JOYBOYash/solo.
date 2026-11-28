@@ -33,21 +33,47 @@ import { PlayerBridge } from './lib/sdk';
 import {
   clearYouTubeKey,
   getYouTubeKey,
-  hasDeploymentYouTubeKey,
-  hasYouTubeKey,
+  hasPersonalYouTubeKey,
+  hasSharedYouTube,
+  hasYouTubeSource,
   looksLikeYouTubeKey,
   searchYouTube,
   setYouTubeKey,
   trendingYouTube,
+  YouTubeLimitError,
 } from './lib/youtube';
 import type { YouTubeTrack } from './lib/playback';
 import { canOfferInstall, installApp, onInstallStateChange } from './lib/pwa';
 import { allowPersonalSources } from './lib/deployment';
 import { icon, type IconName } from './icons';
+import {
+  normalizeRoomCode,
+  ROOM_CODE_ALPHABET,
+  validateDisplayName,
+} from './lib/names';
+import {
+  addSong,
+  clearSessionToken,
+  controlRoom,
+  createRoom,
+  getRoom,
+  inviteUrl,
+  joinRoom,
+  leaveRoom,
+  removeEntry,
+  savedDisplayName,
+  savedSessionToken,
+  saveDisplayName,
+  TogetherApiError,
+  type TogetherEntry,
+  type TogetherPlaybackState,
+  type TogetherRoom,
+} from './lib/together';
+import { TogetherPlayer, type TogetherPlayerStatus } from './lib/together-player';
 
 const app = document.getElementById('app') as HTMLElement;
 
-type NavSection = 'home' | 'youtube' | 'spotify' | 'guides';
+type NavSection = 'home' | 'youtube' | 'spotify' | 'together' | 'guides';
 type GuideSlug = 'youtube' | 'spotify' | 'recording';
 
 /* ------------------------------------------------------------
@@ -164,6 +190,7 @@ function shell(content: HTMLElement, opts?: { active?: NavSection }): void {
             active === 'spotify',
             () => (spotifyReady ? void goLibrary() : renderConnectScreen()),
           ),
+          navLink('Together', 'headphones', active === 'together', () => goTogether()),
           navLink('Guides', 'book', active === 'guides', () => goGuides()),
         ),
         el(
@@ -245,8 +272,8 @@ export function goHome(): void {
 
 export function renderHome(): void {
   document.title = 'Solo — sing with any song';
-  const ytReady = hasYouTubeKey();
-  const ytShared = hasDeploymentYouTubeKey();
+  const ytReady = hasYouTubeSource();
+  const ytShared = hasSharedYouTube();
   const ytPersonal = allowPersonalSources();
   const spotifyReady = Boolean(getClientId());
   const spotifyPersonal = allowsPersonalSpotify();
@@ -314,6 +341,26 @@ export function renderHome(): void {
             iconName: 'spotify',
             onClick: () => (spotifyConnected ? void goLibrary() : renderConnectScreen()),
           }),
+        ),
+        el(
+          'button',
+          {
+            class: 'm-together-banner',
+            onclick: () => goTogether(),
+          },
+          el('span', { class: 'm-together-icon' }, icon('headphones', 20)),
+          el(
+            'span',
+            { class: 'm-together-copy' },
+            el('strong', {}, 'Listen Together'),
+            el('span', {}, 'One room, one queue. Everyone picks a song.'),
+          ),
+          el(
+            'span',
+            { class: 'm-together-go' },
+            'Open',
+            icon('arrowRight', 15),
+          ),
         ),
         nothingReady
           ? el(
@@ -412,7 +459,7 @@ export function goYouTube(): void {
   ytError = '';
   ytMode = 'trending';
   ytQuery = '';
-  ytEditingKey = !hasYouTubeKey() && allowPersonalSources();
+  ytEditingKey = !hasYouTubeSource() && allowPersonalSources();
   renderYouTubeScreen();
   if (!ytEditingKey) {
     if (ytTrending.length) {
@@ -426,12 +473,12 @@ export function goYouTube(): void {
 
 function renderYouTubeScreen(): void {
   document.title = 'YouTube — Solo';
-  const hasKey = hasYouTubeKey();
-  const sharedKey = hasDeploymentYouTubeKey();
+  const hasKey = hasYouTubeSource();
+  const sharedKey = hasSharedYouTube();
   const personal = allowPersonalSources();
   const showSetup = personal && (!hasKey || ytEditingKey);
   const showResults = hasKey && !ytEditingKey;
-  const canChangeKey = personal && hasKey && !ytEditingKey && !sharedKey;
+  const canChangeKey = personal && hasPersonalYouTubeKey() && !sharedKey && !ytEditingKey;
   const kicker = !hasKey && !personal ? 'Unavailable' : 'Free mode';
   const content = el(
     'main',
@@ -530,7 +577,7 @@ function renderYouTubeScreen(): void {
             'p',
             { class: 'm-attrib' },
             sharedKey
-              ? 'Music and thumbnails from YouTube.'
+              ? 'Music and thumbnails from YouTube. Shared search, protected by Solo.'
               : 'Music and thumbnails from YouTube. Searches use your Google quota.',
           )
         : null,
@@ -697,6 +744,9 @@ async function loadYouTubeTrending(): Promise<void> {
     ytTracks = tracks;
   } catch (err) {
     if (seq !== ytSeq) return;
+    if (err instanceof YouTubeLimitError) {
+      showYouTubeBlocked(err, () => void loadYouTubeTrending());
+    }
     ytError = err instanceof Error ? err.message : 'YouTube could not be reached.';
   } finally {
     if (seq === ytSeq) {
@@ -728,6 +778,9 @@ async function runYouTubeSearch(query: string): Promise<void> {
     ytTracks = tracks;
   } catch (err) {
     if (seq !== ytSeq) return;
+    if (err instanceof YouTubeLimitError) {
+      showYouTubeBlocked(err, () => void runYouTubeSearch(query));
+    }
     ytError = err instanceof Error ? err.message : 'YouTube search failed.';
   } finally {
     if (seq === ytSeq) {
@@ -801,7 +854,7 @@ function refreshYouTubeResults(): void {
             icon('refresh', 16),
             el('span', {}, 'Try again'),
           ),
-          hasDeploymentYouTubeKey() || !allowPersonalSources()
+          !allowPersonalSources() || hasSharedYouTube()
             ? null
             : el(
                 'button',
@@ -889,6 +942,1430 @@ function startYouTubeRoom(index: number): void {
 }
 
 /* ------------------------------------------------------------
+   YouTube limit screen
+   ------------------------------------------------------------ */
+
+let ytBlockTimer = 0;
+let ytBlockReturnFocus: HTMLElement | null = null;
+
+function closeYouTubeBlocked(): void {
+  if (ytBlockTimer) {
+    window.clearInterval(ytBlockTimer);
+    ytBlockTimer = 0;
+  }
+  document.getElementById('yt-block')?.remove();
+  ytBlockReturnFocus?.focus();
+  ytBlockReturnFocus = null;
+}
+
+function splitCountdown(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  if (hours) {
+    return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}
+
+/**
+ * A full-screen pause with a live retry countdown. Shown when the shared
+ * YouTube proxy blocks this address, the shared minute budget is full, or the
+ * daily Google quota is spent.
+ */
+export function showYouTubeBlocked(error: YouTubeLimitError, retry?: () => void): void {
+  closeYouTubeBlocked();
+  ytBlockReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+  const title =
+    error.scope === 'ip'
+      ? 'Too many requests'
+      : error.scope === 'quota'
+        ? 'YouTube is resting'
+        : error.scope === 'global'
+          ? 'Solo is busy'
+          : 'YouTube needs a pause';
+  const deadline = error.retryAt > 0 ? error.retryAt : 0;
+  const time = el('p', { class: 'yt-block-time', role: 'status', 'aria-live': 'polite' });
+  const retryBtn = el(
+    'button',
+    {
+      class: 'btn btn-primary',
+      onclick: () => {
+        if (retryBtn.disabled) return;
+        closeYouTubeBlocked();
+        retry?.();
+      },
+    },
+    icon('refresh', 16),
+    el('span', {}, 'Try again'),
+  ) as HTMLButtonElement;
+  const closeBtn = el(
+    'button',
+    { class: 'btn', onclick: () => closeYouTubeBlocked() },
+    'Not now',
+  ) as HTMLButtonElement;
+
+  const overlay = el(
+    'div',
+    {
+      class: 'yt-block',
+      id: 'yt-block',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': 'yt-block-title',
+      onkeydown: (event) => {
+        if ((event as KeyboardEvent).key === 'Escape') closeYouTubeBlocked();
+      },
+    },
+    el(
+      'div',
+      { class: 'yt-block-card' },
+      el('span', { class: 'yt-block-icon' }, icon('alert', 30)),
+      el('span', { class: 'm-kicker' }, 'YouTube protection'),
+      el('h2', { id: 'yt-block-title' }, title),
+      el('p', { class: 'yt-block-copy' }, error.message),
+      time,
+      el('div', { class: 'yt-block-actions' }, retryBtn, closeBtn),
+      el(
+        'p',
+        { class: 'yt-block-fine' },
+        'Solo limits shared searches so one connection cannot use up the free YouTube quota for everyone.',
+      ),
+    ),
+  );
+
+  document.body.append(overlay);
+
+  const update = (): void => {
+    if (!document.getElementById('yt-block')) return;
+    const left = deadline - Date.now();
+    if (deadline && left > 0) {
+      time.textContent = `Try again in ${splitCountdown(left)}.`;
+      retryBtn.disabled = true;
+    } else {
+      time.textContent = 'You can try again now.';
+      retryBtn.disabled = false;
+      if (ytBlockTimer) {
+        window.clearInterval(ytBlockTimer);
+        ytBlockTimer = 0;
+      }
+    }
+  };
+  update();
+  if (deadline && deadline > Date.now()) {
+    ytBlockTimer = window.setInterval(update, 1000);
+  }
+  (retryBtn.disabled ? closeBtn : retryBtn).focus();
+}
+
+/* ------------------------------------------------------------
+   Listen Together
+   ------------------------------------------------------------ */
+
+interface TogetherRefs {
+  playerHost: HTMLElement;
+  overlay: HTMLElement;
+  overlayTitle: HTMLElement;
+  overlayText: HTMLElement;
+  overlayAction: HTMLButtonElement;
+  nowTitle: HTMLElement;
+  nowArtist: HTMLElement;
+  nowMeta: HTMLElement;
+  nowState: HTMLElement;
+  progressFill: HTMLElement;
+  progressNow: HTMLElement;
+  progressTotal: HTMLElement;
+  playBtn: HTMLButtonElement;
+  skipBtn: HTMLButtonElement;
+  hostNote: HTMLElement;
+  volume: HTMLInputElement;
+  queueList: HTMLElement;
+  queueCount: HTMLElement;
+  memberList: HTMLElement;
+  memberCount: HTMLElement;
+  inviteCode: HTMLElement;
+  addForm: HTMLFormElement;
+  addInput: HTMLInputElement;
+  addResults: HTMLElement;
+  addStatus: HTMLElement;
+  status: HTMLElement;
+  expiry: HTMLElement;
+}
+
+let tgCode = '';
+let tgToken = '';
+let tgRoom: TogetherRoom | null = null;
+let tgRefs: TogetherRefs | null = null;
+let tgPlayer: TogetherPlayer | null = null;
+let tgPlayerStatus: TogetherPlayerStatus = {
+  ready: false,
+  playing: false,
+  needsGesture: false,
+  error: '',
+};
+let tgPollTimer = 0;
+let tgProgressTimer = 0;
+let tgSeq = 0;
+let tgRefreshing = false;
+let tgStatus = '';
+let tgAnchor = {
+  state: 'idle' as TogetherPlaybackState,
+  positionMs: 0,
+  durationMs: 0,
+  at: 0,
+};
+let tgActionBusy = false;
+let tgAddingId = '';
+let tgSearchSeq = 0;
+let tgSearchTimer = 0;
+let tgSearchBusy = false;
+let tgSearchResults: YouTubeTrack[] = [];
+let tgSearchError = '';
+let tgSearchQuery = '';
+let tgVisibilityHandler: (() => void) | null = null;
+let tgEndedBusy = false;
+
+function tgSchedule(delay?: number): void {
+  if (tgPollTimer) window.clearTimeout(tgPollTimer);
+  tgPollTimer = 0;
+  if (!tgRefs || document.visibilityState === 'hidden') return;
+  const wait =
+    delay ?? (tgRoom?.playback.state === 'playing' ? 12_000 : 25_000);
+  tgPollTimer = window.setTimeout(() => void tgRefresh(), wait);
+}
+
+function tgApplyRoom(room: TogetherRoom): void {
+  if (!tgRefs) return;
+  tgRoom = room;
+  tgAnchor = {
+    state: room.playback.state,
+    positionMs: room.playback.positionMs,
+    durationMs: room.playback.durationMs,
+    at: performance.now(),
+  };
+  renderTogetherState();
+  tgSchedule();
+}
+
+async function tgRefresh(): Promise<void> {
+  if (!tgRefs || !tgCode || !tgToken || tgRefreshing) return;
+  tgRefreshing = true;
+  const seq = ++tgSeq;
+  try {
+    const room = await getRoom(tgCode, tgToken);
+    if (seq !== tgSeq || !tgRefs) return;
+    tgStatus = '';
+    tgApplyRoom(room);
+  } catch (error) {
+    if (seq !== tgSeq || !tgRefs) return;
+    if (error instanceof TogetherApiError) {
+      if (error.status === 401 || error.code === 'invalid_session') {
+        clearSessionToken(tgCode);
+        const code = tgCode;
+        stopTogetherPage();
+        renderTogetherJoin(code, 'Your room session expired. Join again with your name.');
+        return;
+      }
+      if (error.status === 404 || error.code === 'room_not_found') {
+        clearSessionToken(tgCode);
+        const code = tgCode;
+        stopTogetherPage();
+        renderTogetherJoin(code, 'That room has ended.', true);
+        return;
+      }
+      if (error.status === 429) {
+        const wait = error.retryAt > Date.now() ? error.retryAt - Date.now() : 5_000;
+        tgStatus = 'Room is busy. Reconnecting…';
+        renderTogetherStatus();
+        tgSchedule(Math.max(5_000, wait));
+        return;
+      }
+    }
+    tgStatus = 'Reconnecting…';
+    renderTogetherStatus();
+    tgSchedule(10_000);
+  } finally {
+    tgRefreshing = false;
+  }
+}
+
+function renderTogetherStatus(): void {
+  if (!tgRefs) return;
+  tgRefs.status.textContent = tgStatus || 'Synced';
+  tgRefs.status.dataset.state = tgStatus ? 'warn' : 'ok';
+}
+
+function isTogetherHost(): boolean {
+  return Boolean(tgRoom && tgRoom.youId === tgRoom.hostId);
+}
+
+function hostName(): string {
+  if (!tgRoom) return 'The host';
+  return tgRoom.members.find((member) => member.id === tgRoom?.hostId)?.name ?? 'The host';
+}
+
+function renderTogetherOverlay(): void {
+  const refs = tgRefs;
+  const room = tgRoom;
+  if (!refs || !room) return;
+  let title = '';
+  let text = '';
+  let actionLabel = '';
+  let action: (() => void) | null = null;
+
+  if (tgPlayerStatus.error) {
+    title = 'Playback problem';
+    text = tgPlayerStatus.error;
+    if (isTogetherHost()) {
+      actionLabel = 'Skip song';
+      action = () => void tgControl('skip');
+    }
+  } else if (!room.nowPlaying) {
+    title = room.queue.length ? 'Ready when you are' : 'The queue is empty';
+    text = room.queue.length
+      ? isTogetherHost()
+        ? 'Press play to start the first song.'
+        : `Waiting for ${hostName()} to start.`
+      : isTogetherHost()
+        ? 'Add the first song below.'
+        : `Waiting for ${hostName()} to add a song.`;
+    if (room.queue.length && isTogetherHost()) {
+      actionLabel = 'Play';
+      action = () => void tgControl('play');
+    }
+  } else if (tgPlayerStatus.needsGesture) {
+    title = 'Tap to listen';
+    text = 'Your browser needs one tap before it can play room audio.';
+    actionLabel = 'Start audio';
+    action = () => void tgPlayer?.userResume();
+  } else if (room.playback.state === 'idle') {
+    title = 'Queue finished';
+    text = room.queue.length
+      ? isTogetherHost()
+        ? 'Play the next pick when you are ready.'
+        : `Waiting for ${hostName()} to play the next pick.`
+      : isTogetherHost()
+        ? 'Add another song to keep the room going.'
+        : 'Waiting for someone to add another song.';
+    if (isTogetherHost() && (room.queue.length || room.nowPlaying)) {
+      actionLabel = room.queue.length ? 'Play next' : 'Play again';
+      action = () => void tgControl('play');
+    }
+  }
+
+  if (!title) {
+    refs.overlay.hidden = true;
+    return;
+  }
+  refs.overlay.hidden = false;
+  refs.overlay.dataset.tone = tgPlayerStatus.error ? 'error' : 'info';
+  refs.overlayTitle.textContent = title;
+  refs.overlayText.textContent = text;
+  refs.overlayAction.hidden = !action;
+  refs.overlayAction.textContent = '';
+  if (action) {
+    refs.overlayAction.append(icon('play', 16));
+    refs.overlayAction.append(el('span', {}, actionLabel));
+    refs.overlayAction.onclick = action;
+  } else {
+    refs.overlayAction.onclick = null;
+  }
+}
+
+function renderTogetherQueue(): void {
+  const refs = tgRefs;
+  const room = tgRoom;
+  if (!refs || !room) return;
+  refs.queueCount.textContent = `${room.queue.length} / ${room.limits.queue}`;
+  if (!room.queue.length) {
+    refs.queueList.replaceChildren(
+      el(
+        'p',
+        { class: 'tg-empty' },
+        room.nowPlaying ? 'Nothing after this. Add another song.' : 'Nothing queued yet.',
+      ),
+    );
+    return;
+  }
+  const canRemove = (entry: TogetherEntry): boolean =>
+    isTogetherHost() || entry.addedBy.id === room.youId;
+  refs.queueList.replaceChildren(
+    ...room.queue.map((entry, index) =>
+      el(
+        'div',
+        { class: 'tg-queue-item' },
+        el('span', { class: 'tg-queue-index' }, String(index + 1)),
+        el(
+          'span',
+          { class: 'tg-queue-art' },
+          artwork([{ url: entry.artworkUrl }], 'tg-queue-img', '', '▶'),
+        ),
+        el(
+          'span',
+          { class: 'tg-queue-text' },
+          el('strong', { title: entry.name }, entry.name),
+          el('span', {}, entry.artist),
+          el('span', { class: 'tg-queue-by' }, `Picked by ${entry.addedBy.name}`),
+        ),
+        canRemove(entry)
+          ? el(
+              'button',
+              {
+                class: 'tg-queue-remove',
+                title: 'Remove from queue',
+                'aria-label': `Remove ${entry.name}`,
+                disabled: tgActionBusy,
+                onclick: () => void tgRemove(entry.id),
+              },
+              icon('close', 15),
+            )
+          : null,
+      ),
+    ),
+  );
+}
+
+function renderTogetherMembers(): void {
+  const refs = tgRefs;
+  const room = tgRoom;
+  if (!refs || !room) return;
+  refs.memberCount.textContent = `${room.members.length} / ${room.limits.members}`;
+  refs.inviteCode.textContent = room.code;
+  const expires = new Date(room.expiresAt);
+  refs.expiry.textContent = Number.isFinite(expires.getTime())
+    ? `This room closes by ${expires.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`
+    : 'This room closes automatically.';
+  refs.memberList.replaceChildren(
+    ...room.members.map((member) =>
+      el(
+        'div',
+        { class: `tg-member${member.isYou ? ' you' : ''}` },
+        el('span', { class: 'tg-avatar' }, member.name.slice(0, 1).toUpperCase()),
+        el(
+          'span',
+          { class: 'tg-member-text' },
+          el('strong', {}, member.name),
+          member.isYou ? el('span', { class: 'tg-you' }, 'You') : null,
+        ),
+        member.isHost ? el('span', { class: 'tg-host-chip' }, 'Host') : null,
+      ),
+    ),
+  );
+}
+
+function renderTogetherState(): void {
+  const refs = tgRefs;
+  const room = tgRoom;
+  if (!refs || !room) return;
+  const host = isTogetherHost();
+  const playing = room.playback.state === 'playing';
+  const now = room.nowPlaying;
+
+  refs.nowTitle.textContent = now?.name ?? 'Nothing playing';
+  refs.nowArtist.textContent =
+    now?.artist ?? (room.queue.length ? 'The queue is ready.' : 'Add a song to begin.');
+  refs.nowMeta.textContent = now ? `Picked by ${now.addedBy.name}` : '';
+  refs.nowState.textContent = now
+    ? playing
+      ? 'Playing'
+      : room.playback.state === 'paused'
+        ? 'Paused'
+        : 'Finished'
+    : 'Waiting';
+
+  refs.playBtn.disabled = !host || (!now && !room.queue.length) || tgActionBusy;
+  refs.playBtn.title = host ? (playing ? 'Pause room' : 'Play room') : `Only ${hostName()} controls playback`;
+  refs.playBtn.setAttribute('aria-label', playing ? 'Pause room' : 'Play room');
+  refs.playBtn.replaceChildren(icon(playing ? 'pause' : 'play', 20));
+  refs.skipBtn.disabled = !host || (!now && !room.queue.length) || tgActionBusy;
+  refs.skipBtn.title = host ? 'Skip this song' : `Only ${hostName()} controls playback`;
+  refs.hostNote.textContent = host
+    ? 'You control playback for everyone.'
+    : `${hostName()} controls playback.`;
+
+  renderTogetherStatus();
+  renderTogetherQueue();
+  renderTogetherMembers();
+  renderTogetherOverlay();
+  tgUpdateProgress();
+
+  tgPlayer?.sync(room.nowPlaying, room.playback.state, room.playback.positionMs);
+}
+
+function tgUpdateProgress(): void {
+  const refs = tgRefs;
+  if (!refs) return;
+  const room = tgRoom;
+  if (!room?.nowPlaying) {
+    refs.progressFill.style.width = '0%';
+    refs.progressNow.textContent = '0:00';
+    refs.progressTotal.textContent = '0:00';
+    return;
+  }
+  let position = tgAnchor.positionMs;
+  if (tgAnchor.state === 'playing') {
+    position += Math.max(0, performance.now() - tgAnchor.at);
+  }
+  if (tgAnchor.durationMs > 0) {
+    position = Math.min(position, tgAnchor.durationMs);
+  }
+  const percent =
+    tgAnchor.durationMs > 0 ? Math.min(100, (position / tgAnchor.durationMs) * 100) : 0;
+  refs.progressFill.style.width = `${percent}%`;
+  refs.progressNow.textContent = formatMs(position);
+  refs.progressTotal.textContent = formatMs(tgAnchor.durationMs);
+}
+
+async function tgControl(action: 'play' | 'pause' | 'skip'): Promise<void> {
+  if (!tgRoom || !tgToken || tgActionBusy) return;
+  tgActionBusy = true;
+  renderTogetherState();
+  try {
+    tgApplyRoom(await controlRoom(tgCode, tgToken, action));
+  } catch (error) {
+    tgHandleError(error, () => void tgControl(action));
+  } finally {
+    tgActionBusy = false;
+    renderTogetherState();
+  }
+}
+
+async function tgRemove(entryId: string): Promise<void> {
+  if (!tgRoom || !tgToken || tgActionBusy) return;
+  tgActionBusy = true;
+  renderTogetherState();
+  try {
+    tgApplyRoom(await removeEntry(tgCode, tgToken, entryId));
+    toast('Removed from the queue.');
+  } catch (error) {
+    tgHandleError(error, () => void tgRemove(entryId));
+  } finally {
+    tgActionBusy = false;
+    renderTogetherState();
+  }
+}
+
+function tgHandleError(error: unknown, retry: () => void): void {
+  if (error instanceof TogetherApiError) {
+    if (error.status === 401 || error.code === 'invalid_session') {
+      const code = tgCode;
+      clearSessionToken(code);
+      stopTogetherPage();
+      renderTogetherJoin(code, 'Your room session expired. Join again with your name.');
+      return;
+    }
+    if (error.status === 404 || error.code === 'room_not_found') {
+      const code = tgCode;
+      clearSessionToken(code);
+      stopTogetherPage();
+      renderTogetherJoin(code, 'That room has ended.', true);
+      return;
+    }
+    if (
+      error.status === 429 &&
+      error.retryAt > Date.now() &&
+      (error.code === 'ip_blocked' || error.code === 'global_rate' || error.code === 'quota')
+    ) {
+      const scope =
+        error.code === 'quota' ? 'quota' : error.code === 'global_rate' ? 'global' : 'ip';
+      showYouTubeBlocked(new YouTubeLimitError(error.message, error.retryAt, scope), retry);
+      return;
+    }
+    toast(error.message, 'error');
+    return;
+  }
+  toast(error instanceof Error ? error.message : 'That did not work. Try again.', 'error');
+}
+
+async function tgLeave(): Promise<void> {
+  if (tgCode && tgToken) {
+    const code = tgCode;
+    const token = tgToken;
+    try {
+      await leaveRoom(code, token);
+    } catch {
+      clearSessionToken(code);
+    }
+  }
+  stopTogetherPage();
+  goTogether();
+}
+
+function tgRenderSearch(): void {
+  const refs = tgRefs;
+  const room = tgRoom;
+  if (!refs || !room) return;
+  refs.addForm.hidden = !hasYouTubeSource();
+  if (!hasYouTubeSource()) {
+    refs.addResults.replaceChildren(
+      el(
+        'p',
+        { class: 'tg-empty' },
+        'Song search is not configured on this copy. You can still listen to the queue.',
+      ),
+    );
+    return;
+  }
+  if (tgSearchBusy) {
+    refs.addStatus.textContent = 'Searching…';
+  } else if (tgSearchError) {
+    refs.addStatus.textContent = tgSearchError;
+  } else {
+    refs.addStatus.textContent = '';
+  }
+  if (tgSearchBusy) {
+    refs.addResults.replaceChildren(el('div', { class: 'tg-search-loading' }, el('span', { class: 'm-spinner' })));
+    return;
+  }
+  if (!tgSearchResults.length) {
+    refs.addResults.replaceChildren(
+      tgSearchQuery && !tgSearchError
+        ? el('p', { class: 'tg-empty' }, `No matches for “${tgSearchQuery}”.`)
+        : el('p', { class: 'tg-empty' }, 'Search YouTube and tap a song to add it.'),
+    );
+    return;
+  }
+  refs.addResults.replaceChildren(
+    ...tgSearchResults.map((track) =>
+      el(
+        'button',
+        {
+          class: 'tg-result',
+          disabled: Boolean(tgAddingId),
+          onclick: () => void tgAddTrack(track),
+        },
+        artwork([{ url: track.artworkUrl }], 'tg-result-img', '', '▶'),
+        el(
+          'span',
+          { class: 'tg-result-text' },
+          el('strong', {}, track.name),
+          el('span', {}, track.artist),
+        ),
+        el(
+          'span',
+          { class: 'tg-result-add' },
+          tgAddingId === track.id ? el('span', { class: 'm-spinner' }) : icon('plus', 16),
+        ),
+      ),
+    ),
+  );
+}
+
+async function tgSearchNow(query: string): Promise<void> {
+  if (!tgRefs) return;
+  const seq = ++tgSearchSeq;
+  tgSearchQuery = query;
+  tgSearchBusy = true;
+  tgSearchError = '';
+  tgSearchResults = [];
+  tgRenderSearch();
+  try {
+    const tracks = await searchYouTube(query, 8);
+    if (seq !== tgSearchSeq || !tgRefs) return;
+    tgSearchResults = tracks;
+  } catch (error) {
+    if (seq !== tgSearchSeq || !tgRefs) return;
+    if (error instanceof YouTubeLimitError) {
+      showYouTubeBlocked(error, () => void tgSearchNow(query));
+    }
+    tgSearchError = error instanceof Error ? error.message : 'YouTube search failed.';
+  } finally {
+    if (seq === tgSearchSeq) {
+      tgSearchBusy = false;
+      tgRenderSearch();
+    }
+  }
+}
+
+async function tgAddTrack(track: YouTubeTrack): Promise<void> {
+  if (!tgToken || !tgRoom || tgAddingId) return;
+  tgAddingId = track.id;
+  tgRenderSearch();
+  try {
+    const room = await addSong(tgCode, tgToken, track.id);
+    tgSearchResults = [];
+    tgSearchQuery = '';
+    tgSearchError = '';
+    if (tgRefs) tgRefs.addInput.value = '';
+    tgApplyRoom(room);
+    toast(`Added ${track.name}.`);
+  } catch (error) {
+    tgHandleError(error, () => void tgAddTrack(track));
+  } finally {
+    tgAddingId = '';
+    tgRenderSearch();
+  }
+}
+
+function startTogetherRoomPage(code: string): void {
+  stopTogetherPage();
+  tgCode = code;
+  const token = savedSessionToken(code);
+  if (!token) {
+    renderTogetherJoin(code);
+    return;
+  }
+  tgToken = token;
+  renderTogetherRoomShell(code);
+  void tgRefresh();
+}
+
+function initTogetherRoomCallbacks(): void {
+  if (!tgRefs) return;
+  tgPlayer = new TogetherPlayer(tgRefs.playerHost);
+  tgPlayer.onStatus = (status) => {
+    tgPlayerStatus = status;
+    renderTogetherOverlay();
+  };
+  tgPlayer.onEnded = () => {
+    if (tgEndedBusy) return;
+    tgEndedBusy = true;
+    window.setTimeout(() => {
+      tgEndedBusy = false;
+      void tgRefresh();
+    }, 1200);
+  };
+  tgPlayer.setVolume(Number(tgRefs.volume.value));
+  tgProgressTimer = window.setInterval(tgUpdateProgress, 1000);
+  tgVisibilityHandler = () => {
+    if (document.visibilityState === 'visible') void tgRefresh();
+    else if (tgPollTimer) {
+      window.clearTimeout(tgPollTimer);
+      tgPollTimer = 0;
+    }
+  };
+  document.addEventListener('visibilitychange', tgVisibilityHandler);
+
+  const form = tgRefs.addForm;
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const query = tgRefs?.addInput.value.trim() ?? '';
+    if (query.length < 2) return;
+    window.clearTimeout(tgSearchTimer);
+    void tgSearchNow(query);
+  });
+  tgRefs.addInput.addEventListener('input', () => {
+    window.clearTimeout(tgSearchTimer);
+    const query = tgRefs?.addInput.value.trim() ?? '';
+    if (query.length < 2) {
+      tgSearchSeq++;
+      tgSearchResults = [];
+      tgSearchQuery = '';
+      tgSearchError = '';
+      tgSearchBusy = false;
+      tgRenderSearch();
+      return;
+    }
+    tgSearchTimer = window.setTimeout(() => void tgSearchNow(query), 500);
+  });
+}
+
+function renderTogetherRoomShell(code: string): void {
+  document.title = `Room ${code} — Solo`;
+  const playerHost = el('div', { class: 'tg-player-host' });
+  const overlayTitle = el('h3');
+  const overlayText = el('p');
+  const overlayAction = el('button', { class: 'btn btn-primary' }) as HTMLButtonElement;
+  const overlay = el(
+    'div',
+    { class: 'tg-player-overlay', hidden: true },
+    el('span', { class: 'tg-overlay-icon' }, icon('headphones', 24)),
+    overlayTitle,
+    overlayText,
+    overlayAction,
+  );
+  const nowTitle = el('strong', { class: 'tg-now-title' }, 'Connecting…');
+  const nowArtist = el('span', { class: 'tg-now-artist' });
+  const nowMeta = el('span', { class: 'tg-now-meta' });
+  const nowState = el('span', { class: 'tg-now-state' }, 'Syncing');
+  const progressFill = el('span', { class: 'tg-progress-fill' });
+  const progressNow = el('span', {}, '0:00');
+  const progressTotal = el('span', {}, '0:00');
+  const playBtn = el('button', {
+    class: 'tg-control tg-control-main',
+    type: 'button',
+    'aria-label': 'Play room',
+  }) as HTMLButtonElement;
+  const skipBtn = el('button', {
+    class: 'tg-control',
+    type: 'button',
+    'aria-label': 'Skip song',
+  }) as HTMLButtonElement;
+  skipBtn.append(icon('next', 18));
+  const hostNote = el('p', { class: 'tg-host-note' });
+  const volume = el('input', {
+    class: 'tg-volume-input',
+    type: 'range',
+    min: '0',
+    max: '100',
+    value: '100',
+    'aria-label': 'Your volume',
+  }) as HTMLInputElement;
+
+  const queueList = el('div', { class: 'tg-queue-list' });
+  const queueCount = el('span', { class: 'tg-count' });
+  const memberList = el('div', { class: 'tg-member-list' });
+  const memberCount = el('span', { class: 'tg-count' });
+  const inviteCode = el('strong', { class: 'tg-invite-code' });
+  const addInput = el('input', {
+    class: 'tg-add-input',
+    type: 'search',
+    placeholder: 'Search a song to add',
+    autocomplete: 'off',
+    spellcheck: 'false',
+    maxlength: '100',
+  }) as HTMLInputElement;
+  const addStatus = el('p', { class: 'tg-add-status' });
+  const addResults = el('div', { class: 'tg-add-results' });
+  const addForm = el(
+    'form',
+    { class: 'tg-add-form' },
+    addInput,
+    el(
+      'button',
+      { class: 'btn btn-primary', type: 'submit' },
+      icon('search', 16),
+      el('span', {}, 'Find'),
+    ),
+  ) as HTMLFormElement;
+  const status = el('span', { class: 'tg-sync', 'data-state': 'ok' }, 'Connecting…');
+  const expiry = el('p', { class: 'tg-expiry' });
+
+  const content = el(
+    'main',
+    { class: 'page m-page tg-page' },
+    el(
+      'section',
+      { class: 'container m-page-head tg-head' },
+      el(
+        'a',
+        {
+          class: 'm-back',
+          href: '#/together',
+          onclick: (event) => {
+            event.preventDefault();
+            goTogether();
+          },
+        },
+        icon('arrowLeft', 16),
+        el('span', {}, 'Together'),
+      ),
+      el(
+        'div',
+        { class: 'tg-title-row' },
+        el(
+          'div',
+          { class: 'm-title-row' },
+          el('span', { class: 'm-title-icon', 'data-source': 'together' }, icon('headphones', 30)),
+          el(
+            'div',
+            { class: 'm-title-text' },
+            el('span', { class: 'm-kicker' }, 'Listen Together'),
+            el('h2', {}, `Room ${code}`),
+          ),
+        ),
+        el(
+          'div',
+          { class: 'tg-head-actions' },
+          el(
+            'button',
+            {
+              class: 'btn btn-small',
+              onclick: async () => {
+                const url = inviteUrl(code);
+                try {
+                  await navigator.clipboard.writeText(url);
+                  toast('Invite link copied.');
+                } catch {
+                  toast(`Share this room code: ${code}`);
+                }
+              },
+            },
+            icon('copy', 15),
+            el('span', {}, 'Copy invite'),
+          ),
+          el(
+            'button',
+            {
+              class: 'btn btn-small btn-ghost',
+              onclick: () => void tgLeave(),
+            },
+            icon('close', 15),
+            el('span', {}, 'Leave'),
+          ),
+        ),
+      ),
+      el('p', { class: 'm-page-sub' }, 'One queue. Everyone hears the same song in the same order.'),
+    ),
+    el(
+      'section',
+      { class: 'container m-body tg-body' },
+      el(
+        'div',
+        { class: 'tg-status-row' },
+        el('span', {}, 'Status'),
+        status,
+      ),
+      el(
+        'div',
+        { class: 'tg-layout' },
+        el(
+          'div',
+          { class: 'tg-main' },
+          el(
+            'div',
+            { class: 'tg-player-card' },
+            el('div', { class: 'tg-player-frame' }, playerHost, overlay),
+            el(
+              'div',
+              { class: 'tg-progress' },
+              el('div', { class: 'tg-progress-track' }, progressFill),
+              el(
+                'div',
+                { class: 'tg-progress-time' },
+                progressNow,
+                el('span', {}, '/'),
+                progressTotal,
+              ),
+            ),
+            el(
+              'div',
+              { class: 'tg-now' },
+              el(
+                'div',
+                { class: 'tg-now-text' },
+                el('div', { class: 'tg-now-kicker' }, nowState, nowMeta),
+                nowTitle,
+                nowArtist,
+              ),
+              el(
+                'div',
+                { class: 'tg-controls' },
+                playBtn,
+                skipBtn,
+              ),
+            ),
+            el(
+              'div',
+              { class: 'tg-bottom-row' },
+              hostNote,
+              el(
+                'label',
+                { class: 'tg-volume' },
+                icon('volume', 15),
+                volume,
+              ),
+            ),
+          ),
+          el(
+            'div',
+            { class: 'tg-panel tg-add-panel' },
+            el(
+              'div',
+              { class: 'tg-panel-head' },
+              el('h3', {}, 'Add a song'),
+              el('span', { class: 'tg-count' }, 'YouTube'),
+            ),
+            addForm,
+            addStatus,
+            addResults,
+          ),
+        ),
+        el(
+          'aside',
+          { class: 'tg-side' },
+          el(
+            'div',
+            { class: 'tg-panel' },
+            el(
+              'div',
+              { class: 'tg-panel-head' },
+              el('h3', {}, 'In the room'),
+              memberCount,
+            ),
+            el(
+              'div',
+              { class: 'tg-invite' },
+              el(
+                'span',
+                { class: 'tg-invite-copy' },
+                el('span', { class: 'tg-invite-label' }, 'Room code'),
+                inviteCode,
+              ),
+              el(
+                'button',
+                {
+                  class: 'tg-icon-btn',
+                  title: 'Copy invite link',
+                  'aria-label': 'Copy invite link',
+                  onclick: async () => {
+                    try {
+                      await navigator.clipboard.writeText(inviteUrl(code));
+                      toast('Invite link copied.');
+                    } catch {
+                      toast(`Share this room code: ${code}`);
+                    }
+                  },
+                },
+                icon('copy', 15),
+              ),
+            ),
+            memberList,
+            expiry,
+          ),
+          el(
+            'div',
+            { class: 'tg-panel tg-queue-panel' },
+            el(
+              'div',
+              { class: 'tg-panel-head' },
+              el('h3', {}, 'Up next'),
+              queueCount,
+            ),
+            queueList,
+          ),
+        ),
+      ),
+    ),
+  );
+
+  shell(content, { active: 'together' });
+
+  tgRefs = {
+    playerHost,
+    overlay,
+    overlayTitle,
+    overlayText,
+    overlayAction,
+    nowTitle,
+    nowArtist,
+    nowMeta,
+    nowState,
+    progressFill,
+    progressNow,
+    progressTotal,
+    playBtn,
+    skipBtn,
+    hostNote,
+    volume,
+    queueList,
+    queueCount,
+    memberList,
+    memberCount,
+    inviteCode,
+    addForm,
+    addInput,
+    addResults,
+    addStatus,
+    status,
+    expiry,
+  };
+  playBtn.addEventListener('click', () => {
+    const action = tgRoom?.playback.state === 'playing' ? 'pause' : 'play';
+    void tgControl(action);
+  });
+  skipBtn.addEventListener('click', () => void tgControl('skip'));
+  volume.addEventListener('input', () => {
+    tgPlayer?.setVolume(Number(volume.value));
+  });
+  initTogetherRoomCallbacks();
+  renderTogetherState();
+}
+
+function renderTogetherJoin(code: string, message = '', ended = false): void {
+  document.title = `Join ${code} — Solo`;
+  stopTogetherPage();
+  tgCode = code;
+  const nameInput = el('input', {
+    class: 'tg-input',
+    id: 'tg-join-name',
+    type: 'text',
+    placeholder: 'Your name',
+    autocomplete: 'nickname',
+    spellcheck: 'false',
+    maxlength: '20',
+    value: savedDisplayName(),
+  }) as HTMLInputElement;
+  const error = el('p', { class: 'form-error', hidden: 'true' });
+  const button = el(
+    'button',
+    { class: 'btn btn-primary', type: 'submit' },
+    icon('headphones', 16),
+    el('span', {}, 'Join room'),
+  ) as HTMLButtonElement;
+
+  const form = el(
+    'form',
+    {
+      class: 'tg-form',
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const name = validateDisplayName(nameInput.value);
+        if (!name.ok) {
+          error.hidden = false;
+          error.textContent = name.message;
+          nameInput.focus();
+          return;
+        }
+        error.hidden = true;
+        button.disabled = true;
+        const original = button.textContent;
+        button.textContent = 'Joining…';
+        try {
+          const session = await joinRoom(code, name.name);
+          saveDisplayName(name.name);
+          if (location.hash !== `#/together/${session.code}`) {
+            history.replaceState(null, '', `#/together/${session.code}`);
+          }
+          startTogetherRoomPage(session.code);
+        } catch (err) {
+          error.hidden = false;
+          error.textContent =
+            err instanceof Error ? err.message : 'Could not join that room.';
+          button.disabled = false;
+          button.textContent = original;
+        }
+      },
+    },
+    nameInput,
+    button,
+    error,
+  );
+
+  const content = el(
+    'main',
+    { class: 'page m-page tg-page' },
+    el(
+      'section',
+      { class: 'container m-page-head tg-head' },
+      el(
+        'a',
+        {
+          class: 'm-back',
+          href: '#/together',
+          onclick: (event) => {
+            event.preventDefault();
+            goTogether();
+          },
+        },
+        icon('arrowLeft', 16),
+        el('span', {}, 'Together'),
+      ),
+      el(
+        'div',
+        { class: 'm-title-row' },
+        el('span', { class: 'm-title-icon', 'data-source': 'together' }, icon('headphones', 30)),
+        el(
+          'div',
+          { class: 'm-title-text' },
+          el('span', { class: 'm-kicker' }, 'Room invite'),
+          el('h2', {}, code),
+        ),
+      ),
+    ),
+    el(
+      'section',
+      { class: 'container m-body' },
+      el(
+        'div',
+        { class: 'tg-gate' },
+        el('span', { class: 'tg-gate-icon' }, icon(ended ? 'alert' : 'headphones', 28)),
+        el('h3', {}, ended ? 'This room has ended' : 'Join the room'),
+        message ? el('p', { class: 'tg-gate-message' }, message) : null,
+        ended
+          ? el(
+              'button',
+              { class: 'btn btn-primary', onclick: () => goTogether() },
+              'Find another room',
+            )
+          : form,
+        !ended
+          ? el(
+              'p',
+              { class: 'tg-fine' },
+              'Names are public in the room. Letters and numbers only.',
+            )
+          : null,
+      ),
+    ),
+  );
+  shell(content, { active: 'together' });
+  if (!ended) nameInput.focus();
+}
+
+function renderTogetherLanding(error = ''): void {
+  document.title = 'Listen Together — Solo';
+  stopTogetherPage();
+  const newName = el('input', {
+    class: 'tg-input',
+    id: 'tg-new-name',
+    type: 'text',
+    placeholder: 'Your name',
+    autocomplete: 'nickname',
+    spellcheck: 'false',
+    maxlength: '20',
+    value: savedDisplayName(),
+  }) as HTMLInputElement;
+  const createError = el('p', { class: 'form-error', hidden: 'true' });
+  const createButton = el(
+    'button',
+    { class: 'btn btn-primary', type: 'submit' },
+    icon('plus', 16),
+    el('span', {}, 'Create room'),
+  ) as HTMLButtonElement;
+
+  const codeInput = el('input', {
+    class: 'tg-input tg-code-input',
+    id: 'tg-room-code',
+    type: 'text',
+    placeholder: 'ROOM CODE',
+    autocomplete: 'off',
+    autocapitalize: 'characters',
+    spellcheck: 'false',
+    maxlength: '6',
+    inputmode: 'text',
+  }) as HTMLInputElement;
+  codeInput.addEventListener('input', () => {
+    const cleaned = Array.from(codeInput.value.toUpperCase())
+      .filter((char) => ROOM_CODE_ALPHABET.includes(char))
+      .slice(0, 6)
+      .join('');
+    if (codeInput.value !== cleaned) codeInput.value = cleaned;
+  });
+  const joinName = el('input', {
+    class: 'tg-input',
+    id: 'tg-join-name-landing',
+    type: 'text',
+    placeholder: 'Your name',
+    autocomplete: 'nickname',
+    spellcheck: 'false',
+    maxlength: '20',
+    value: savedDisplayName(),
+  }) as HTMLInputElement;
+  const joinError = el('p', { class: 'form-error', hidden: 'true' });
+  const joinButton = el(
+    'button',
+    { class: 'btn btn-primary', type: 'submit' },
+    icon('headphones', 16),
+    el('span', {}, 'Join room'),
+  ) as HTMLButtonElement;
+
+  const createForm = el(
+    'form',
+    {
+      class: 'tg-form',
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const name = validateDisplayName(newName.value);
+        if (!name.ok) {
+          createError.hidden = false;
+          createError.textContent = name.message;
+          newName.focus();
+          return;
+        }
+        createError.hidden = true;
+        createButton.disabled = true;
+        const original = createButton.textContent;
+        createButton.textContent = 'Creating…';
+        try {
+          const session = await createRoom(name.name);
+          saveDisplayName(name.name);
+          location.hash = `#/together/${session.code}`;
+        } catch (err) {
+          createError.hidden = false;
+          createError.textContent =
+            err instanceof Error ? err.message : 'Could not create a room.';
+          createButton.disabled = false;
+          createButton.textContent = original;
+        }
+      },
+    },
+    newName,
+    createButton,
+    createError,
+  );
+
+  const joinForm = el(
+    'form',
+    {
+      class: 'tg-form',
+      onsubmit: async (event) => {
+        event.preventDefault();
+        const code = normalizeRoomCode(codeInput.value);
+        if (!code) {
+          joinError.hidden = false;
+          joinError.textContent = 'Enter the 6-character room code from the invite.';
+          codeInput.focus();
+          return;
+        }
+        const name = validateDisplayName(joinName.value);
+        if (!name.ok) {
+          joinError.hidden = false;
+          joinError.textContent = name.message;
+          joinName.focus();
+          return;
+        }
+        joinError.hidden = true;
+        joinButton.disabled = true;
+        const original = joinButton.textContent;
+        joinButton.textContent = 'Joining…';
+        try {
+          const session = await joinRoom(code, name.name);
+          saveDisplayName(name.name);
+          location.hash = `#/together/${session.code}`;
+        } catch (err) {
+          joinError.hidden = false;
+          joinError.textContent =
+            err instanceof Error ? err.message : 'Could not join that room.';
+          joinButton.disabled = false;
+          joinButton.textContent = original;
+        }
+      },
+    },
+    codeInput,
+    joinName,
+    joinButton,
+    joinError,
+  );
+
+  const content = el(
+    'main',
+    { class: 'page m-page tg-page' },
+    el(
+      'section',
+      { class: 'container m-page-head tg-head' },
+      el(
+        'a',
+        { class: 'm-back', href: '#', onclick: (event) => { event.preventDefault(); goHome(); } },
+        icon('arrowLeft', 16),
+        el('span', {}, 'Home'),
+      ),
+      el(
+        'div',
+        { class: 'm-title-row' },
+        el('span', { class: 'm-title-icon', 'data-source': 'together' }, icon('headphones', 30)),
+        el(
+          'div',
+          { class: 'm-title-text' },
+          el('span', { class: 'm-kicker' }, 'Listen Together'),
+          el('h2', {}, 'One room, one queue'),
+        ),
+      ),
+      el(
+        'p',
+        { class: 'm-page-sub' },
+        'Everyone picks a song. The queue plays in order, and the room shows who chose it.',
+      ),
+    ),
+    el(
+      'section',
+      { class: 'container m-body tg-body' },
+      error ? el('p', { class: 'form-error tg-landing-error' }, error) : null,
+      el(
+        'div',
+        { class: 'tg-landing' },
+        el(
+          'div',
+          { class: 'tg-panel tg-landing-card' },
+          el(
+            'div',
+            { class: 'tg-panel-head' },
+            el('h3', {}, 'Start a room'),
+            el('span', { class: 'tg-count' }, 'Host'),
+          ),
+          el('p', { class: 'tg-card-copy' }, 'You get the play, pause and skip controls.'),
+          createForm,
+        ),
+        el(
+          'div',
+          { class: 'tg-panel tg-landing-card' },
+          el(
+            'div',
+            { class: 'tg-panel-head' },
+            el('h3', {}, 'Join a room'),
+            el('span', { class: 'tg-count' }, 'Guest'),
+          ),
+          el('p', { class: 'tg-card-copy' }, 'Use the code or invite link someone shared.'),
+          joinForm,
+        ),
+      ),
+      el(
+        'p',
+        { class: 'tg-fine' },
+        'Anyone with the room code can join while the room is open. Names are public. Rooms close automatically after a quiet spell.',
+      ),
+    ),
+  );
+  shell(content, { active: 'together' });
+}
+
+export function goTogether(): void {
+  leaveRoomIfActive();
+  if (location.hash === '#/together') {
+    handleTogetherRoute();
+    return;
+  }
+  location.hash = '#/together';
+}
+
+export function handleTogetherRoute(): boolean {
+  if (!location.hash.startsWith('#/together')) return false;
+  leaveRoomIfActive();
+  const raw = location.hash.slice('#/together'.length).replace(/^\/+/, '').split('?')[0]!;
+  const segment = raw.split('/')[0] ?? '';
+  if (!segment) {
+    renderTogetherLanding();
+    return true;
+  }
+  const code = normalizeRoomCode(segment);
+  if (!code || raw.includes('/')) {
+    renderTogetherLanding('That invite link is not valid.');
+    return true;
+  }
+  startTogetherRoomPage(code);
+  return true;
+}
+
+function stopTogetherPage(): void {
+  tgSeq++;
+  // Invalidate any refresh that is still in flight. The new room page must be
+  // able to start its own first load; otherwise a discarded response can leave
+  // the shell on "Connecting…" forever.
+  tgRefreshing = false;
+  tgEndedBusy = false;
+  if (tgPollTimer) {
+    window.clearTimeout(tgPollTimer);
+    tgPollTimer = 0;
+  }
+  if (tgProgressTimer) {
+    window.clearInterval(tgProgressTimer);
+    tgProgressTimer = 0;
+  }
+  window.clearTimeout(tgSearchTimer);
+  if (tgVisibilityHandler) {
+    document.removeEventListener('visibilitychange', tgVisibilityHandler);
+    tgVisibilityHandler = null;
+  }
+  tgPlayer?.destroy();
+  tgPlayer = null;
+  tgRefs = null;
+  tgRoom = null;
+  tgToken = '';
+  tgCode = '';
+  tgStatus = '';
+  tgActionBusy = false;
+  tgAddingId = '';
+  tgSearchSeq++;
+  tgSearchBusy = false;
+  tgSearchResults = [];
+  tgSearchError = '';
+  tgSearchQuery = '';
+  tgPlayerStatus = { ready: false, playing: false, needsGesture: false, error: '' };
+}
+
+/* ------------------------------------------------------------
    Spotify — connect with a shared or personal app Client ID
    ------------------------------------------------------------ */
 
@@ -949,7 +2426,7 @@ export function renderConnectScreen(error?: string, forceSetup = false): void {
       clientId && deploymentId && !usingDeployment && personal
         ? el('p', { class: 'm-attrib' }, 'This browser uses its own Spotify app.')
         : null,
-      hasYouTubeKey()
+      hasYouTubeSource()
         ? el(
             'div',
             { class: 'm-escape' },
@@ -1055,7 +2532,7 @@ function spotifyUnavailableCard(): HTMLElement {
       {},
       'This copy of Solo does not include Spotify. YouTube is free and needs no account.',
     ),
-    hasYouTubeKey()
+    hasYouTubeSource()
       ? el(
           'div',
           { class: 'm-state-actions' },
@@ -2032,7 +3509,7 @@ const SHARED_SPOTIFY_GUIDE: Guide = {
 
 function guideFor(slug: GuideSlug): Guide | null {
   if (slug === 'youtube') {
-    if (hasDeploymentYouTubeKey()) return SHARED_YOUTUBE_GUIDE;
+    if (hasSharedYouTube()) return SHARED_YOUTUBE_GUIDE;
     return allowPersonalSources() ? GUIDES.youtube : null;
   }
   if (slug === 'spotify') {
@@ -2312,4 +3789,5 @@ function openGuideModal(slug: 'youtube' | 'spotify'): void {
 
 export function leaveRoomIfActive(): void {
   if (store.roomActive) closeRoom();
+  stopTogetherPage();
 }
